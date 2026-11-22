@@ -132,13 +132,11 @@ jobs:
             fi
           fi
 
-      - name: Run Differential Infection Mutation Testing
+      - name: Run Infection Mutation Testing
         if: steps.has_composer.outputs.exists == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          REF_NAME: ${{ github.ref_name }}
-          BEFORE_SHA: ${{ github.event.before }}
         shell: bash
         run: |
           if [ ! -f infection.json.dist ] || [ ! -x vendor/bin/infection ]; then
@@ -173,22 +171,14 @@ jobs:
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             TARGET_REF="${BASE_REF:-main}"
+            echo "Running differential Infection mutation testing against origin/${TARGET_REF}..."
             git rev-parse --verify "origin/${TARGET_REF}" >/dev/null 2>&1 || git fetch origin "${TARGET_REF}:refs/remotes/origin/${TARGET_REF}" || git fetch origin "$TARGET_REF" || true
             INFECTION_ARGS+=(
               "--git-diff-lines"
               "--git-diff-base=origin/${TARGET_REF}"
             )
-          elif [ "$EVENT_NAME" = "push" ]; then
-            DIFF_BASE="HEAD~1"
-            if [[ "${BEFORE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              DIFF_BASE="${BEFORE_SHA}"
-            fi
-            if git rev-parse --verify "${DIFF_BASE}" >/dev/null 2>&1; then
-              INFECTION_ARGS+=(
-                "--git-diff-lines"
-                "--git-diff-base=${DIFF_BASE}"
-              )
-            fi
+          else
+            echo "Running full Infection mutation testing suite on ${EVENT_NAME}..."
           fi
 
           INFECTION_EXIT=0
