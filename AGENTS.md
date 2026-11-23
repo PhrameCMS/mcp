@@ -15,7 +15,7 @@
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
-- PSR-4 namespace: `Phrame\Mcp\` -> `src/`, tests: `Phrame\Mcp\Tests\` -> `tests/`.
+- PSR-4 namespace: `PhrameCms\Mcp\` -> `src/`, tests: `PhrameCms\Mcp\Tests\` -> `tests/`.
 
 ## Workflow & Verification
 1. Pick issues with `status/ready` + zero open Forgejo dependencies.

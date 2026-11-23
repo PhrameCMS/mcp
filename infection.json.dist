@@ -1,0 +1,21 @@
+{
+    "$schema": "vendor/infection/infection/resources/schema.json",
+    "source": {
+        "directories": [
+            "src"
+        ],
+        "excludes": [
+            "Contract",
+            "Exception"
+        ]
+    },
+    "logs": {
+        "summary": "var/coverage/infection-summary.log"
+    },
+    "tmpDir": "var/cache/infection",
+    "minMsi": 70,
+    "minCoveredMsi": 70,
+    "mutators": {
+        "@default": true
+    }
+}

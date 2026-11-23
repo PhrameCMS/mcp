@@ -1,0 +1,52 @@
+includes:
+    - vendor/spaze/phpstan-disallowed-calls/extension.neon
+
+parameters:
+    level: max
+    tmpDir: var/cache/phpstan
+    treatPhpDocTypesAsCertain: false
+    reportUnmatchedIgnoredErrors: true
+    paths:
+        - src
+        - tests
+    filesRootDir: %currentWorkingDirectory%
+    disallowedFunctionCalls:
+        -
+            function:
+                - 'eval()'
+                - 'exec()'
+                - 'passthru()'
+                - 'system()'
+                - 'shell_exec()'
+                - 'proc_open()'
+                - 'popen()'
+            message: 'dynamic code and shell execution are forbidden in PhrameCMS'
+        -
+            function:
+                - 'unserialize()'
+                - 'extract()'
+            message: 'unsafe deserialization and dynamic symbol table extraction are forbidden'
+        -
+            function:
+                - 'var_dump()'
+                - 'dump()'
+                - 'dd()'
+                - 'phpinfo()'
+            message: 'debug output functions are forbidden; use a PSR-3 logger instead'
+        -
+            function:
+                - 'md5()'
+                - 'sha1()'
+            message: 'use hash() with SHA-256 or stronger (or password_hash() for passwords)'
+            allowIn:
+                - tests/*
+        -
+            function:
+                - 'rand()'
+                - 'mt_rand()'
+            message: 'use random_int() or Random\Randomizer instead of weak PRNGs'
+            allowIn:
+                - tests/*
+        -
+            function: 'mail()'
+            message: 'direct mail() calls are forbidden; use a dedicated mail transport'
