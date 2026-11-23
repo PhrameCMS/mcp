@@ -1,0 +1,443 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Mcp\Server;
+
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
+use PhrameCms\Core\Exception\CoreException;
+use PhrameCms\Core\Exception\OperationNotFoundException;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationRegistry;
+use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
+use PhrameCms\Mcp\Contract\McpServerInterface;
+use PhrameCms\Mcp\Exception\ResourceNotFoundException;
+use PhrameCms\Mcp\Protocol\JsonRpcError;
+use PhrameCms\Mcp\Protocol\JsonRpcRequest;
+use PhrameCms\Mcp\Protocol\JsonRpcResponse;
+use PhrameCms\Mcp\Protocol\ToolDefinition;
+use stdClass;
+use Throwable;
+
+final readonly class McpServer implements McpServerInterface
+{
+    private const int RESOURCE_NOT_FOUND_CODE = -32002;
+    private const int AUTHORIZATION_ERROR_CODE = -32003;
+
+    /** @var list<McpResourceProviderInterface> */
+    private array $resourceProviders;
+
+    /**
+     * @param iterable<McpResourceProviderInterface> $resourceProviders
+     */
+    public function __construct(
+        private OperationRegistry $operationRegistry,
+        private OperationBus $operationBus,
+        iterable $resourceProviders = [],
+        private string $serverName = 'phramecms-mcp',
+        private string $serverVersion = '0.1.0',
+        private string $protocolVersion = '2025-03-26',
+    ) {
+        $providers = [];
+        foreach ($resourceProviders as $provider) {
+            $providers[] = $provider;
+        }
+        $this->resourceProviders = $providers;
+    }
+
+    public function handle(JsonRpcRequest $request, ActorInterface $actor): ?JsonRpcResponse
+    {
+        if ($request->isNotification()) {
+            return null;
+        }
+
+        return match ($request->method) {
+            'initialize' => $this->handleInitialize($request),
+            'notifications/initialized' => JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_REQUEST,
+                    'Method "notifications/initialized" is a notification and must not include an id.',
+                ),
+            ),
+            'ping' => JsonRpcResponse::success($request->id, new stdClass()),
+            'tools/list' => $this->handleToolsList($request),
+            'tools/call' => $this->handleToolsCall($request, $actor),
+            'resources/list' => $this->handleResourcesList($request, $actor),
+            'resources/read' => $this->handleResourcesRead($request, $actor),
+            default => JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::METHOD_NOT_FOUND,
+                    sprintf('Method "%s" not found.', $request->method),
+                ),
+            ),
+        };
+    }
+
+    private function handleInitialize(JsonRpcRequest $request): JsonRpcResponse
+    {
+        return JsonRpcResponse::success($request->id, [
+            'protocolVersion' => $this->protocolVersion,
+            'capabilities' => [
+                'tools' => new stdClass(),
+                'resources' => new stdClass(),
+            ],
+            'serverInfo' => [
+                'name' => $this->serverName,
+                'version' => $this->serverVersion,
+            ],
+        ]);
+    }
+
+    private function handleToolsList(JsonRpcRequest $request): JsonRpcResponse
+    {
+        $tools = [];
+
+        foreach ($this->operationRegistry->all() as $operation) {
+            $tools[] = $this->buildToolDefinition($operation)->toArray();
+        }
+
+        return JsonRpcResponse::success($request->id, [
+            'tools' => $tools,
+        ]);
+    }
+
+    private function buildToolDefinition(OperationInterface $operation): ToolDefinition
+    {
+        $metadata = $operation->metadata();
+        $inputSchema = $metadata->inputSchema;
+
+        if ($inputSchema === []) {
+            $inputSchema = [
+                'type' => 'object',
+                'properties' => [],
+            ];
+        }
+
+        if ($metadata->supportsDryRun) {
+            /** @var array<string, mixed> $properties */
+            $properties = isset($inputSchema['properties']) && is_array($inputSchema['properties'])
+                ? $inputSchema['properties']
+                : [];
+
+            if (!isset($properties['dry_run'])) {
+                $properties['dry_run'] = [
+                    'type' => 'boolean',
+                    'description' => 'When true, validate and preview changes without persisting.',
+                    'default' => false,
+                ];
+            }
+
+            if (!isset($properties['idempotency_key'])) {
+                $properties['idempotency_key'] = [
+                    'type' => 'string',
+                    'minLength' => 1,
+                    'description' => 'Optional idempotency key for safe live-execution retries.',
+                ];
+            }
+
+            $inputSchema['properties'] = $properties;
+        }
+
+        return new ToolDefinition(
+            name: $metadata->name,
+            description: $metadata->description,
+            inputSchema: $inputSchema,
+            annotations: [
+                'readOnlyHint' => !$metadata->mutatesState,
+                'destructiveHint' => $metadata->mutatesState,
+            ],
+        );
+    }
+
+    private function handleToolsCall(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
+    {
+        $name = $request->params['name'] ?? null;
+        if (!is_string($name) || trim($name) === '') {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_PARAMS,
+                    'Parameter "name" must be a non-empty string.',
+                ),
+            );
+        }
+
+        $arguments = $request->params['arguments'] ?? [];
+        if (!is_array($arguments) || ($arguments !== [] && array_is_list($arguments))) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_PARAMS,
+                    'Parameter "arguments" must be an object when provided.',
+                ),
+            );
+        }
+
+        $dryRun = false;
+        if (array_key_exists('dry_run', $arguments)) {
+            if (!is_bool($arguments['dry_run'])) {
+                return JsonRpcResponse::error(
+                    $request->id,
+                    new JsonRpcError(
+                        JsonRpcError::INVALID_PARAMS,
+                        'Tool argument "dry_run" must be a boolean.',
+                    ),
+                );
+            }
+
+            $dryRun = $arguments['dry_run'];
+            unset($arguments['dry_run']);
+        }
+
+        $idempotencyKey = null;
+        if (array_key_exists('idempotency_key', $arguments)) {
+            $rawKey = $arguments['idempotency_key'];
+            if ($rawKey !== null) {
+                if (!is_string($rawKey) || trim($rawKey) === '') {
+                    return JsonRpcResponse::error(
+                        $request->id,
+                        new JsonRpcError(
+                            JsonRpcError::INVALID_PARAMS,
+                            'Tool argument "idempotency_key" must be a non-empty string or null.',
+                        ),
+                    );
+                }
+
+                $idempotencyKey = $rawKey;
+            }
+
+            unset($arguments['idempotency_key']);
+        }
+
+        /** @var array<string, mixed> $input */
+        $input = [];
+        foreach ($arguments as $key => $value) {
+            $input[(string) $key] = $value;
+        }
+
+        $context = new ExecutionContext(
+            actor: $actor,
+            correlationId: bin2hex(random_bytes(16)),
+            dryRun: $dryRun,
+            idempotencyKey: $idempotencyKey,
+        );
+
+        try {
+            $result = $this->operationBus->execute(new OperationRequest(
+                operation: $name,
+                input: $input,
+                context: $context,
+            ));
+
+            $payload = [
+                'operation' => $name,
+                'dry_run' => $result->dryRun,
+                'data' => $result->data,
+            ];
+
+            if ($result->diff !== null) {
+                $payload['diff'] = $result->diff;
+            }
+
+            if ($result->target !== null) {
+                $payload['target'] = $result->target;
+            }
+
+            if ($result->beforeHash !== null) {
+                $payload['before_hash'] = $result->beforeHash;
+            }
+
+            if ($result->afterHash !== null) {
+                $payload['after_hash'] = $result->afterHash;
+            }
+
+            if ($result->meta !== []) {
+                $payload['meta'] = $result->meta;
+            }
+
+            return $this->toolResultResponse($request->id, $payload, isError: false);
+        } catch (OperationNotFoundException $e) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_PARAMS,
+                    $e->getMessage(),
+                    ['operation' => $name],
+                ),
+            );
+        } catch (AuthorizationException $e) {
+            return $this->toolResultResponse(
+                $request->id,
+                [
+                    'error' => 'authorization_denied',
+                    'message' => $e->getMessage(),
+                    'operation' => $e->operation() ?? $name,
+                    'actor_id' => $e->actorId() ?? $actor->id(),
+                    'required_permissions' => $e->requiredPermissions(),
+                ],
+                isError: true,
+            );
+        } catch (ValidationException $e) {
+            $validation = $e->toArray();
+
+            return $this->toolResultResponse(
+                $request->id,
+                [
+                    'error' => 'validation_failed',
+                    'message' => $validation['message'],
+                    'operation' => $name,
+                    'errors' => $validation['errors'],
+                    'errorsByPath' => $validation['errorsByPath'],
+                ],
+                isError: true,
+            );
+        } catch (CoreException $e) {
+            return $this->toolResultResponse(
+                $request->id,
+                [
+                    'error' => 'operation_failed',
+                    'message' => $e->getMessage(),
+                    'operation' => $name,
+                    'exception' => $e::class,
+                ],
+                isError: true,
+            );
+        } catch (Throwable) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INTERNAL_ERROR,
+                    'Internal server error.',
+                ),
+            );
+        }
+    }
+
+    private function handleResourcesList(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
+    {
+        $resources = [];
+
+        foreach ($this->resourceProviders as $provider) {
+            foreach ($provider->listResources($actor) as $definition) {
+                $resources[] = $definition->toArray();
+            }
+        }
+
+        return JsonRpcResponse::success($request->id, [
+            'resources' => $resources,
+        ]);
+    }
+
+    private function handleResourcesRead(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
+    {
+        $uri = $request->params['uri'] ?? null;
+        if (!is_string($uri) || trim($uri) === '') {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_PARAMS,
+                    'Parameter "uri" must be a non-empty string.',
+                ),
+            );
+        }
+
+        $matchedProvider = null;
+        foreach ($this->resourceProviders as $provider) {
+            if ($provider->supports($uri)) {
+                $matchedProvider = $provider;
+                break;
+            }
+        }
+
+        if ($matchedProvider === null) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_PARAMS,
+                    sprintf('Unsupported resource URI "%s".', $uri),
+                    ['uri' => $uri],
+                ),
+            );
+        }
+
+        try {
+            $content = $matchedProvider->read($uri, $actor);
+
+            return JsonRpcResponse::success($request->id, [
+                'contents' => [$content->toArray()],
+            ]);
+        } catch (ResourceNotFoundException|OperationNotFoundException $e) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    self::RESOURCE_NOT_FOUND_CODE,
+                    $e->getMessage(),
+                    ['uri' => $uri],
+                ),
+            );
+        } catch (AuthorizationException $e) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    self::AUTHORIZATION_ERROR_CODE,
+                    $e->getMessage(),
+                    [
+                        'uri' => $uri,
+                        'operation' => $e->operation(),
+                        'actor_id' => $e->actorId() ?? $actor->id(),
+                        'required_permissions' => $e->requiredPermissions(),
+                    ],
+                ),
+            );
+        } catch (ValidationException $e) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INVALID_PARAMS,
+                    $e->getMessage(),
+                    $e->toArray(),
+                ),
+            );
+        } catch (CoreException $e) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INTERNAL_ERROR,
+                    $e->getMessage(),
+                    ['uri' => $uri],
+                ),
+            );
+        } catch (Throwable) {
+            return JsonRpcResponse::error(
+                $request->id,
+                new JsonRpcError(
+                    JsonRpcError::INTERNAL_ERROR,
+                    'Internal server error.',
+                ),
+            );
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function toolResultResponse(int|string|null $id, array $payload, bool $isError): JsonRpcResponse
+    {
+        return JsonRpcResponse::success($id, [
+            'content' => [
+                [
+                    'type' => 'text',
+                    'text' => json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+                ],
+            ],
+            'isError' => $isError,
+        ]);
+    }
+}

@@ -1,0 +1,234 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Mcp\Tests\Resource;
+
+use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
+use PhrameCms\Core\Audit\InMemoryAuditLogger;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationRegistry;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
+use PhrameCms\Mcp\Exception\ResourceNotFoundException;
+use PhrameCms\Mcp\Resource\ConfigResourceProvider;
+use PHPUnit\Framework\TestCase;
+use stdClass;
+
+final class ConfigResourceProviderTest extends TestCase
+{
+    public function testListResourcesDependsOnConfigListRegistration(): void
+    {
+        $registry = new OperationRegistry();
+        $provider = new ConfigResourceProvider($registry, $this->createBus($registry));
+        $actor = $this->createActor();
+
+        self::assertSame([], $provider->listResources($actor));
+
+        $registry->register($this->createOperation(
+            'config.list',
+            ['type' => 'object', 'additionalProperties' => false],
+            static fn(): OperationResult => new OperationResult(data: ['names' => [], 'count' => 0]),
+        ));
+
+        $providerWithOp = new ConfigResourceProvider($registry, $this->createBus($registry));
+        $resources = $providerWithOp->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(ConfigResourceProvider::SCHEMA_URI, $resources[0]->uri);
+        self::assertSame('Configuration Schemas & Index', $resources[0]->name);
+        self::assertSame('application/json', $resources[0]->mimeType);
+    }
+
+    public function testSupportsValidAndInvalidConfigUris(): void
+    {
+        $registry = new OperationRegistry();
+        $provider = new ConfigResourceProvider($registry, $this->createBus($registry));
+
+        self::assertTrue($provider->supports('phrame://schema/config'));
+        self::assertTrue($provider->supports('phrame://config/system.site'));
+        self::assertTrue($provider->supports('phrame://config/entity.type.article'));
+
+        self::assertFalse($provider->supports('phrame://schema/entities'));
+        self::assertFalse($provider->supports('phrame://config/'));
+        self::assertFalse($provider->supports('phrame://config/single'));
+        self::assertFalse($provider->supports('phrame://config/System.Site'));
+        self::assertFalse($provider->supports('phrame://config/system.site/extra'));
+    }
+
+    public function testReadSchemaWithAndWithoutSchemaProvidersAndConfigGet(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'config.list',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: [
+                    'names' => ['system.site'],
+                    'count' => 1,
+                ]),
+            ),
+            $this->createOperation(
+                'config.get',
+                [
+                    'type' => 'object',
+                    'required' => ['name'],
+                    'properties' => ['name' => ['type' => 'string']],
+                    'additionalProperties' => false,
+                ],
+                static function (array $input): OperationResult {
+                    if ($input['name'] === 'missing.config') {
+                        return new OperationResult(data: [
+                            'name' => 'missing.config',
+                            'exists' => false,
+                            'data' => null,
+                            'hash' => null,
+                        ]);
+                    }
+
+                    return new OperationResult(data: [
+                        'name' => $input['name'],
+                        'exists' => true,
+                        'data' => ['site_name' => 'PhrameCMS'],
+                        'hash' => 'sha256-abc',
+                    ]);
+                },
+            ),
+        ]);
+
+        $actor = $this->createActor();
+
+        // Empty schema providers serializes schemas as {}
+        $emptySchemasProvider = new ConfigResourceProvider($registry, $this->createBus($registry));
+        $emptyContent = $emptySchemasProvider->read('phrame://schema/config', $actor);
+        self::assertStringContainsString('"schemas":{}', $emptyContent->text);
+
+        // Non-ConfigSchemaProviderInterface objects are ignored safely
+        $schemaProvider = new class implements ConfigSchemaProviderInterface {
+            public function prefix(): string
+            {
+                return 'system.';
+            }
+
+            public function schema(): array
+            {
+                return ['type' => 'object', 'properties' => ['site_name' => ['type' => 'string']]];
+            }
+        };
+
+        $provider = new ConfigResourceProvider(
+            $registry,
+            $this->createBus($registry),
+            [new stdClass(), $schemaProvider],
+        );
+
+        $schemaContent = $provider->read('phrame://schema/config', $actor);
+        self::assertSame([
+            'names' => ['system.site'],
+            'count' => 1,
+            'schemas' => [
+                'system.' => ['type' => 'object', 'properties' => ['site_name' => ['type' => 'string']]],
+            ],
+        ], json_decode($schemaContent->text, true, 512, JSON_THROW_ON_ERROR));
+
+        $configContent = $provider->read('phrame://config/system.site', $actor);
+        self::assertSame([
+            'name' => 'system.site',
+            'exists' => true,
+            'data' => ['site_name' => 'PhrameCMS'],
+            'hash' => 'sha256-abc',
+        ], json_decode($configContent->text, true, 512, JSON_THROW_ON_ERROR));
+
+        try {
+            $provider->read('phrame://config/missing.config', $actor);
+            self::fail('Expected ResourceNotFoundException for missing config.');
+        } catch (ResourceNotFoundException $e) {
+            self::assertSame('phrame://config/missing.config', $e->uri());
+        }
+
+        try {
+            $provider->read('phrame://config/invalid', $actor);
+            self::fail('Expected ResourceNotFoundException for unsupported URI.');
+        } catch (ResourceNotFoundException $e) {
+            self::assertSame('phrame://config/invalid', $e->uri());
+        }
+    }
+
+    private function createBus(OperationRegistry $registry): OperationBus
+    {
+        return new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $inputSchema
+     * @param callable(array<string, mixed>, ExecutionContext): OperationResult $handler
+     */
+    private function createOperation(string $name, array $inputSchema, callable $handler): OperationInterface
+    {
+        return new class ($name, $inputSchema, $handler) implements OperationInterface {
+            /**
+             * @param array<string, mixed> $inputSchema
+             * @param callable(array<string, mixed>, ExecutionContext): OperationResult $handler
+             */
+            public function __construct(
+                private string $name,
+                private array $inputSchema,
+                private mixed $handler,
+            ) {}
+
+            public function metadata(): OperationMetadata
+            {
+                return new OperationMetadata(
+                    name: $this->name,
+                    description: 'Test op',
+                    inputSchema: $this->inputSchema,
+                    outputSchema: ['type' => 'object'],
+                );
+            }
+
+            public function execute(array $input, ExecutionContext $context): OperationResult
+            {
+                return ($this->handler)($input, $context);
+            }
+        };
+    }
+
+    private function createActor(): ActorInterface
+    {
+        return new class implements ActorInterface {
+            public function id(): string
+            {
+                return 'agent-1';
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Agent;
+            }
+
+            public function scopes(): array
+            {
+                return ['*'];
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+    }
+}

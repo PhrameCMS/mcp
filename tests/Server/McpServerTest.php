@@ -1,0 +1,854 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Mcp\Tests\Server;
+
+use Generator;
+use PhrameCms\Config\ConfigModule;
+use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
+use PhrameCms\Core\Audit\InMemoryAuditLogger;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Exception\CoreException;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Kernel;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationRegistry;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Schema\ValidationError;
+use PhrameCms\Core\Schema\ValidationResult;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
+use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\EntityModule;
+use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
+use PhrameCms\Mcp\Protocol\JsonRpcError;
+use PhrameCms\Mcp\Protocol\JsonRpcRequest;
+use PhrameCms\Mcp\Protocol\JsonRpcResponse;
+use PhrameCms\Mcp\Protocol\ResourceContent;
+use PhrameCms\Mcp\Protocol\ResourceDefinition;
+use PhrameCms\Mcp\Resource\AuditResourceProvider;
+use PhrameCms\Mcp\Resource\ConfigResourceProvider;
+use PhrameCms\Mcp\Resource\EntityResourceProvider;
+use PhrameCms\Mcp\Server\McpServer;
+use PhrameCms\User\Contract\AuditRepositoryInterface;
+use PhrameCms\User\Security\AuthenticatedActor;
+use PhrameCms\User\UserModule;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+
+final class McpServerTest extends TestCase
+{
+    public function testFullMcpHandshakeToolsDryRunIdempotencyAndResources(): void
+    {
+        $booted = $this->bootFullServer();
+        $server = $booted['server'];
+        $audits = $booted['audits'];
+
+        $adminAgent = new AuthenticatedActor(
+            id: 'agent-admin',
+            type: ActorType::Agent,
+            scopes: ['*'],
+            onBehalfOf: 'user-1',
+            sessionId: 'sess-1',
+        );
+        $unprivilegedAgent = new AuthenticatedActor(
+            id: 'agent-none',
+            type: ActorType::Agent,
+            scopes: [],
+        );
+
+        // 1. initialize
+        $initResponse = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'initialize',
+                'params' => ['protocolVersion' => '2025-03-26'],
+            ]),
+            $adminAgent,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $initResponse);
+        self::assertFalse($initResponse->isError());
+        $initJson = json_encode($initResponse->toArray(), JSON_THROW_ON_ERROR);
+        self::assertStringContainsString('"tools":{}', $initJson);
+        self::assertStringContainsString('"resources":{}', $initJson);
+        $initResult = self::requireMap($initResponse->result);
+        self::assertSame('2025-03-26', $initResult['protocolVersion']);
+        self::assertSame(['name' => 'phramecms-mcp', 'version' => '0.1.0'], $initResult['serverInfo']);
+
+        // 2. notifications/initialized (notification -> null; with id -> INVALID_REQUEST)
+        self::assertNull($server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'method' => 'notifications/initialized',
+            ]),
+            $adminAgent,
+        ));
+        $badNotification = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 99,
+                'method' => 'notifications/initialized',
+            ]),
+            $adminAgent,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $badNotification);
+        self::assertTrue($badNotification->isError());
+        self::assertSame(JsonRpcError::INVALID_REQUEST, $badNotification->error?->code);
+
+        // 3. ping -> {}
+        $pingResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'ping']),
+            $adminAgent,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $pingResponse);
+        self::assertSame('{"jsonrpc":"2.0","id":2,"result":{}}', json_encode($pingResponse->toArray(), JSON_THROW_ON_ERROR));
+
+        // 4. tools/list
+        $toolsResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/list']),
+            $adminAgent,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $toolsResponse);
+        $toolsResult = self::requireMap($toolsResponse->result);
+        /** @var list<array<string, mixed>> $tools */
+        $tools = $toolsResult['tools'];
+        $toolsByName = [];
+        foreach ($tools as $tool) {
+            $name = $tool['name'];
+            self::assertIsString($name);
+            $toolsByName[$name] = $tool;
+        }
+
+        self::assertArrayHasKey('entity.create', $toolsByName);
+        self::assertArrayHasKey('entity.get', $toolsByName);
+        self::assertArrayHasKey('config.set', $toolsByName);
+        self::assertArrayHasKey('audit.list', $toolsByName);
+
+        // Mutating + supportsDryRun tool gets dry_run, idempotency_key, and destructiveHint: true
+        $createSchema = self::requireMap($toolsByName['entity.create']['inputSchema']);
+        $createProps = self::requireMap($createSchema['properties']);
+        self::assertSame([
+            'type' => 'boolean',
+            'description' => 'When true, validate and preview changes without persisting.',
+            'default' => false,
+        ], $createProps['dry_run']);
+        self::assertSame([
+            'type' => 'string',
+            'minLength' => 1,
+            'description' => 'Optional idempotency key for safe live-execution retries.',
+        ], $createProps['idempotency_key']);
+        self::assertSame(['readOnlyHint' => false, 'destructiveHint' => true], $toolsByName['entity.create']['annotations']);
+
+        // Read-only + !supportsDryRun tool does NOT get dry_run / idempotency_key
+        $getSchema = self::requireMap($toolsByName['entity.get']['inputSchema']);
+        $getProps = self::requireMap($getSchema['properties']);
+        self::assertArrayNotHasKey('dry_run', $getProps);
+        self::assertArrayNotHasKey('idempotency_key', $getProps);
+        self::assertSame(['readOnlyHint' => true, 'destructiveHint' => false], $toolsByName['entity.get']['annotations']);
+
+        // 5. tools/call with dry_run: true -> zero persistence
+        $dryRunType = $this->callTool($server, $adminAgent, 4, 'entity_type.create', [
+            'id' => 'node',
+            'label' => 'Content',
+            'dry_run' => true,
+        ]);
+        self::assertFalse($dryRunType['isError']);
+        self::assertTrue($dryRunType['payload']['dry_run']);
+        self::assertIsArray($dryRunType['payload']['diff']);
+
+        // Verify 'node' was NOT persisted
+        $schemaAfterDry = $this->callTool($server, $adminAgent, 5, 'entity.schema', []);
+        self::assertFalse($schemaAfterDry['isError']);
+        self::assertSame([], self::requireMap($schemaAfterDry['payload']['data'])['schemas']);
+
+        // 6. tools/call live schema + entity setup + idempotency_key replay
+        self::assertFalse($this->callTool($server, $adminAgent, 6, 'entity_type.create', [
+            'id' => 'node',
+            'label' => 'Content',
+        ])['isError']);
+        self::assertFalse($this->callTool($server, $adminAgent, 7, 'bundle.create', [
+            'entity_type' => 'node',
+            'id' => 'article',
+            'label' => 'Article',
+        ])['isError']);
+        self::assertFalse($this->callTool($server, $adminAgent, 8, 'field_storage.create', [
+            'entity_type' => 'node',
+            'name' => 'title',
+            'type' => 'string',
+        ])['isError']);
+        self::assertFalse($this->callTool($server, $adminAgent, 9, 'field_instance.attach', [
+            'entity_type' => 'node',
+            'bundle' => 'article',
+            'field_name' => 'title',
+            'label' => 'Title',
+            'required' => true,
+        ])['isError']);
+
+        $firstCreate = $this->callTool($server, $adminAgent, 10, 'entity.create', [
+            'entity_type' => 'node',
+            'bundle' => 'article',
+            'fields' => ['title' => 'MCP Hello'],
+            'idempotency_key' => 'idem-create-1',
+        ]);
+        self::assertFalse($firstCreate['isError']);
+        self::assertFalse($firstCreate['payload']['dry_run']);
+        $createdEntity = self::requireMap(self::requireMap($firstCreate['payload']['data'])['entity']);
+        $entityId = $createdEntity['id'];
+        self::assertIsString($entityId);
+        self::assertArrayHasKey('target', $firstCreate['payload']);
+        self::assertArrayHasKey('after_hash', $firstCreate['payload']);
+
+        // Replay with same idempotency_key -> identical entity ID, still only 1 entity in list
+        $replayedCreate = $this->callTool($server, $adminAgent, 11, 'entity.create', [
+            'entity_type' => 'node',
+            'bundle' => 'article',
+            'fields' => ['title' => 'MCP Hello'],
+            'idempotency_key' => 'idem-create-1',
+        ]);
+        self::assertFalse($replayedCreate['isError']);
+        $replayedEntity = self::requireMap(self::requireMap($replayedCreate['payload']['data'])['entity']);
+        self::assertSame($entityId, $replayedEntity['id']);
+
+        $listEntities = $this->callTool($server, $adminAgent, 12, 'entity.list', [
+            'entity_type' => 'node',
+            'bundle' => 'article',
+        ]);
+        self::assertFalse($listEntities['isError']);
+        self::assertSame(1, self::requireMap($listEntities['payload']['data'])['total']);
+
+        // Store a config object for phrame://config/{name} (with explicit dry_run: false)
+        self::assertFalse($this->callTool($server, $adminAgent, 13, 'config.set', [
+            'name' => 'system.site',
+            'data' => ['name' => 'PhrameCMS MCP'],
+            'dry_run' => false,
+        ])['isError']);
+
+        // 7. resources/list (does not pollute audit log for unprivileged actor)
+        $auditsBeforeList = count($audits->recent(200));
+        $listResourcesUnpriv = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 14, 'method' => 'resources/list']),
+            $unprivilegedAgent,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $listResourcesUnpriv);
+        self::assertFalse($listResourcesUnpriv->isError());
+        self::assertCount($auditsBeforeList, $audits->recent(200));
+
+        $listResourcesResult = self::requireMap($listResourcesUnpriv->result);
+        /** @var list<array{uri: string}> $listedResources */
+        $listedResources = $listResourcesResult['resources'];
+        $listedUris = array_map(static fn(array $r): string => $r['uri'], $listedResources);
+        self::assertSame([
+            'phrame://schema/entities',
+            'phrame://schema/config',
+            'phrame://audit/recent',
+        ], $listedUris);
+
+        // 8. resources/read across all 5 built-in URI patterns
+        $entitySchemaResource = $this->readResource($server, $adminAgent, 15, 'phrame://schema/entities');
+        $entitySchemasMap = self::requireMap($entitySchemaResource['schemas']);
+        self::assertArrayHasKey('node', $entitySchemasMap);
+
+        $configSchemaResource = $this->readResource($server, $adminAgent, 16, 'phrame://schema/config');
+        self::assertIsArray($configSchemaResource['names']);
+        self::assertContains('system.site', $configSchemaResource['names']);
+        $registeredConfigSchemas = self::requireMap($configSchemaResource['schemas']);
+        self::assertArrayHasKey('entity.type.', $registeredConfigSchemas);
+
+        $contentResource = $this->readResource($server, $adminAgent, 17, sprintf('phrame://content/node/article/%s', $entityId));
+        self::assertSame($entityId, $contentResource['id']);
+        self::assertSame('node', $contentResource['entityType']);
+        self::assertSame('article', $contentResource['bundle']);
+        self::assertSame(['title' => 'MCP Hello'], $contentResource['fields']);
+
+        $configResource = $this->readResource($server, $adminAgent, 18, 'phrame://config/system.site');
+        self::assertTrue($configResource['exists']);
+        self::assertSame(['name' => 'PhrameCMS MCP'], $configResource['data']);
+
+        $auditResource = $this->readResource($server, $adminAgent, 19, 'phrame://audit/recent');
+        self::assertGreaterThan(0, $auditResource['count']);
+        self::assertIsArray($auditResource['records']);
+        /** @var list<array{correlation_id: string}> $auditRecords */
+        $auditRecords = $auditResource['records'];
+        self::assertSame(32, strlen($auditRecords[0]['correlation_id']));
+    }
+
+    public function testCustomOperationIsExposedInToolsListAndCallable(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'custom.echo',
+                        description: 'Echoes input back.',
+                        inputSchema: [],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(
+                        data: ['echo' => $input, 'dry' => $context->dryRun],
+                        dryRun: $context->dryRun,
+                        diff: ['before' => null, 'after' => $input],
+                        target: 'custom-target',
+                        beforeHash: 'hash-before',
+                        afterHash: 'hash-after',
+                        meta: ['source' => 'custom'],
+                    );
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'custom.predefined',
+                        description: 'Has predefined dry_run and idempotency_key properties.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'dry_run' => ['type' => 'boolean', 'description' => 'Custom dry run'],
+                                'idempotency_key' => ['type' => 'string', 'description' => 'Custom key'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['ok' => true]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+
+        $server = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            serverName: 'custom-mcp',
+            serverVersion: '1.2.3',
+            protocolVersion: '2025-06-01',
+        );
+
+        $actor = new AuthenticatedActor('actor-1', ActorType::Human, ['*']);
+
+        $init = $server->handle(JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 'init', 'method' => 'initialize']), $actor);
+        self::assertInstanceOf(JsonRpcResponse::class, $init);
+        $initResult = self::requireMap($init->result);
+        self::assertSame('2025-06-01', $initResult['protocolVersion']);
+        self::assertSame(['name' => 'custom-mcp', 'version' => '1.2.3'], $initResult['serverInfo']);
+
+        $list = $server->handle(JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']), $actor);
+        self::assertInstanceOf(JsonRpcResponse::class, $list);
+        /** @var list<array<string, mixed>> $tools */
+        $tools = self::requireMap($list->result)['tools'];
+        self::assertCount(2, $tools);
+
+        $echoTool = $tools[0];
+        self::assertSame('custom.echo', $echoTool['name']);
+        $echoSchema = self::requireMap($echoTool['inputSchema']);
+        self::assertSame('object', $echoSchema['type']);
+        $echoProps = self::requireMap($echoSchema['properties']);
+        self::assertArrayHasKey('dry_run', $echoProps);
+        self::assertArrayHasKey('idempotency_key', $echoProps);
+        self::assertSame(['readOnlyHint' => true, 'destructiveHint' => false], $echoTool['annotations']);
+
+        $predefinedSchema = self::requireMap($tools[1]['inputSchema']);
+        $predefinedProps = self::requireMap($predefinedSchema['properties']);
+        self::assertSame('Custom dry run', self::requireMap($predefinedProps['dry_run'])['description']);
+        self::assertSame('Custom key', self::requireMap($predefinedProps['idempotency_key'])['description']);
+
+        $call = $this->callTool($server, $actor, 2, 'custom.echo', [
+            'message' => 'hi',
+            'dry_run' => true,
+            'idempotency_key' => null,
+        ]);
+        self::assertFalse($call['isError']);
+        self::assertTrue($call['payload']['dry_run']);
+        self::assertSame('custom-target', $call['payload']['target']);
+        self::assertSame('hash-before', $call['payload']['before_hash']);
+        self::assertSame('hash-after', $call['payload']['after_hash']);
+        self::assertSame(['source' => 'custom'], $call['payload']['meta']);
+        self::assertSame(['before' => null, 'after' => ['message' => 'hi']], $call['payload']['diff']);
+    }
+
+    public function testUnauthorizedToolAndResourceCallsAreRejectedAndAudited(): void
+    {
+        $booted = $this->bootFullServer();
+        $server = $booted['server'];
+        $audits = $booted['audits'];
+
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+        $restricted = new AuthenticatedActor('agent-readonly', ActorType::Agent, ['entity.node.article.read']);
+
+        // Admin sets up an article + config
+        self::assertFalse($this->callTool($server, $admin, 1, 'entity_type.create', ['id' => 'node', 'label' => 'Node'])['isError']);
+        self::assertFalse($this->callTool($server, $admin, 2, 'bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'])['isError']);
+        $createRes = $this->callTool($server, $admin, 3, 'entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => []]);
+        $entityId = self::requireMap(self::requireMap($createRes['payload']['data'])['entity'])['id'];
+        self::assertIsString($entityId);
+        self::assertFalse($this->callTool($server, $admin, 4, 'config.set', ['name' => 'system.site', 'data' => ['k' => 'v']])['isError']);
+
+        // Restricted agent tries entity_type.create (lacks schema.modify)
+        $deniedTool = $this->callTool($server, $restricted, 5, 'entity_type.create', [
+            'id' => 'blocked_type',
+            'label' => 'Blocked',
+        ]);
+        self::assertTrue($deniedTool['isError']);
+        self::assertSame('authorization_denied', $deniedTool['payload']['error']);
+        self::assertSame('entity_type.create', $deniedTool['payload']['operation']);
+        self::assertSame('agent-readonly', $deniedTool['payload']['actor_id']);
+        self::assertSame(['schema.modify'], $deniedTool['payload']['required_permissions']);
+
+        // Confirm state untouched
+        $schemaCheck = $this->callTool($server, $admin, 6, 'entity.schema', []);
+        $schemas = self::requireMap(self::requireMap($schemaCheck['payload']['data'])['schemas']);
+        self::assertArrayNotHasKey('blocked_type', $schemas);
+
+        // Restricted agent tries resources/read on unauthorized URIs
+        foreach (['phrame://schema/entities', 'phrame://schema/config', 'phrame://config/system.site', 'phrame://audit/recent'] as $uri) {
+            $resp = $server->handle(
+                JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 'r-' . $uri, 'method' => 'resources/read', 'params' => ['uri' => $uri]]),
+                $restricted,
+            );
+            self::assertInstanceOf(JsonRpcResponse::class, $resp);
+            self::assertTrue($resp->isError());
+            self::assertSame(-32003, $resp->error?->code);
+            $data = self::requireMap($resp->error->data);
+            self::assertSame($uri, $data['uri']);
+            self::assertSame('agent-readonly', $data['actor_id']);
+            self::assertIsArray($data['required_permissions']);
+        }
+
+        // Restricted agent CAN read entity content for node.article, while zero-scope agent is rejected
+        $allowedContent = $this->readResource($server, $restricted, 7, sprintf('phrame://content/node/article/%s', $entityId));
+        self::assertSame($entityId, $allowedContent['id']);
+
+        $zeroAgent = new AuthenticatedActor('agent-zero', ActorType::Agent, []);
+        $deniedContent = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 8,
+                'method' => 'resources/read',
+                'params' => ['uri' => sprintf('phrame://content/node/article/%s', $entityId)],
+            ]),
+            $zeroAgent,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $deniedContent);
+        self::assertTrue($deniedContent->isError());
+        self::assertSame(-32003, $deniedContent->error?->code);
+
+        // Verify failed AuditRecords recorded in DB
+        $failedForRestricted = array_filter(
+            $audits->recent(50, 'agent-readonly'),
+            static fn($record): bool => !$record->success,
+        );
+        self::assertGreaterThanOrEqual(5, count($failedForRestricted));
+    }
+
+    public function testValidationFailureAndDomainFailureReturnToolIsErrorTrue(): void
+    {
+        $booted = $this->bootFullServer();
+        $server = $booted['server'];
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        // Missing required 'label' and unexpected extra property
+        $invalid = $this->callTool($server, $admin, 1, 'entity_type.create', [
+            'id' => 'node',
+            'unexpected_field' => 'nope',
+        ]);
+        self::assertTrue($invalid['isError']);
+        self::assertSame('validation_failed', $invalid['payload']['error']);
+        self::assertSame('entity_type.create', $invalid['payload']['operation']);
+        self::assertIsArray($invalid['payload']['errors']);
+        self::assertNotEmpty($invalid['payload']['errors']);
+        self::assertIsArray($invalid['payload']['errorsByPath']);
+
+        // dry_run: true on operation that does not support dry-run
+        $unsupportedDryRun = $this->callTool($server, $admin, 2, 'entity.get', [
+            'id' => 'missing-id',
+            'dry_run' => true,
+        ]);
+        self::assertTrue($unsupportedDryRun['isError']);
+        self::assertSame('validation_failed', $unsupportedDryRun['payload']['error']);
+
+        // Domain CoreException (EntityNotFoundException) -> isError: true
+        $missingEntity = $this->callTool($server, $admin, 3, 'entity.get', [
+            'id' => 'missing-id',
+        ]);
+        self::assertTrue($missingEntity['isError']);
+        self::assertSame('operation_failed', $missingEntity['payload']['error']);
+        self::assertSame('entity.get', $missingEntity['payload']['operation']);
+        self::assertIsString($missingEntity['payload']['exception']);
+    }
+
+    public function testJsonRpcMethodParamsAndResourceErrorCodes(): void
+    {
+        $booted = $this->bootFullServer();
+        $server = $booted['server'];
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        // Unknown method -> -32601
+        $unknownMethod = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'prompts/list']),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $unknownMethod);
+        self::assertInstanceOf(JsonRpcError::class, $unknownMethod->error);
+        self::assertSame(JsonRpcError::METHOD_NOT_FOUND, $unknownMethod->error->code);
+
+        // Unknown tool -> -32602
+        $unknownTool = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 2,
+                'method' => 'tools/call',
+                'params' => ['name' => 'does.not.exist'],
+            ]),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $unknownTool);
+        self::assertInstanceOf(JsonRpcError::class, $unknownTool->error);
+        self::assertSame(JsonRpcError::INVALID_PARAMS, $unknownTool->error->code);
+
+        // Invalid tools/call params -> -32602
+        $invalidToolCases = [
+            [],
+            ['name' => '   '],
+            ['name' => 123],
+            ['name' => 'entity.schema', 'arguments' => 'not-an-object'],
+            ['name' => 'entity.schema', 'arguments' => ['list-item']],
+            ['name' => 'entity.schema', 'arguments' => ['dry_run' => 'yes']],
+            ['name' => 'entity.schema', 'arguments' => ['idempotency_key' => '   ']],
+            ['name' => 'entity.schema', 'arguments' => ['idempotency_key' => 42]],
+        ];
+
+        foreach ($invalidToolCases as $index => $params) {
+            $resp = $server->handle(
+                JsonRpcRequest::fromArray([
+                    'jsonrpc' => '2.0',
+                    'id' => 'tc-' . $index,
+                    'method' => 'tools/call',
+                    'params' => $params,
+                ]),
+                $admin,
+            );
+            self::assertInstanceOf(JsonRpcResponse::class, $resp);
+            self::assertInstanceOf(JsonRpcError::class, $resp->error);
+            self::assertSame(JsonRpcError::INVALID_PARAMS, $resp->error->code);
+        }
+
+        // Invalid resources/read params & unsupported URIs -> -32602
+        foreach ([[], ['uri' => '  '], ['uri' => 123], ['uri' => 'phrame://unknown/path'], ['uri' => 'phrame://config/invalid']] as $index => $params) {
+            $resp = $server->handle(
+                JsonRpcRequest::fromArray([
+                    'jsonrpc' => '2.0',
+                    'id' => 'rr-' . $index,
+                    'method' => 'resources/read',
+                    'params' => $params,
+                ]),
+                $admin,
+            );
+            self::assertInstanceOf(JsonRpcResponse::class, $resp);
+            self::assertInstanceOf(JsonRpcError::class, $resp->error);
+            self::assertSame(JsonRpcError::INVALID_PARAMS, $resp->error->code);
+        }
+
+        // Not-found resources -> -32002
+        foreach (['phrame://content/node/article/nonexistent', 'phrame://config/missing.key'] as $uri) {
+            $resp = $server->handle(
+                JsonRpcRequest::fromArray([
+                    'jsonrpc' => '2.0',
+                    'id' => 'nf-' . $uri,
+                    'method' => 'resources/read',
+                    'params' => ['uri' => $uri],
+                ]),
+                $admin,
+            );
+            self::assertInstanceOf(JsonRpcResponse::class, $resp);
+            self::assertInstanceOf(JsonRpcError::class, $resp->error);
+            self::assertSame(-32002, $resp->error->code);
+            self::assertSame(['uri' => $uri], $resp->error->data);
+        }
+    }
+
+    public function testUnexpectedThrowableAndProviderErrorsAndGeneratorProviders(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'boom.op',
+                        description: 'Throws unexpected runtime exception',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    throw new RuntimeException('secret internal db password');
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+
+        $faultyProvider = new class implements McpResourceProviderInterface {
+            public function listResources(ActorInterface $actor): array
+            {
+                return [
+                    new ResourceDefinition('phrame://test/validation', 'Validation Test'),
+                ];
+            }
+
+            public function supports(string $uri): bool
+            {
+                return str_starts_with($uri, 'phrame://test/');
+            }
+
+            public function read(string $uri, ActorInterface $actor): ResourceContent
+            {
+                return match ($uri) {
+                    'phrame://test/validation' => throw ValidationException::fromResult(
+                        ValidationResult::invalid([new ValidationError('', 'Bad URI query', 'format')]),
+                    ),
+                    'phrame://test/core' => throw new CoreException('Core read failure'),
+                    default => throw new RuntimeException('secret stack detail'),
+                };
+            }
+        };
+
+        $providerGenerator = (static function () use ($faultyProvider, $registry, $bus): Generator {
+            yield $faultyProvider;
+            yield new EntityResourceProvider($registry, $bus);
+        })();
+
+        $server = new McpServer($registry, $bus, $providerGenerator);
+        $actor = new AuthenticatedActor('actor-1', ActorType::Agent, ['*']);
+
+        // OperationNotFoundException during resources/read -> -32002
+        $missingOpResource = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 0,
+                'method' => 'resources/read',
+                'params' => ['uri' => 'phrame://schema/entities'],
+            ]),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $missingOpResource);
+        self::assertInstanceOf(JsonRpcError::class, $missingOpResource->error);
+        self::assertSame(-32002, $missingOpResource->error->code);
+
+        // Unexpected throwable on tools/call -> -32603 without leaking message
+        $toolBoom = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'tools/call',
+                'params' => ['name' => 'boom.op'],
+            ]),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $toolBoom);
+        self::assertInstanceOf(JsonRpcError::class, $toolBoom->error);
+        self::assertSame(JsonRpcError::INTERNAL_ERROR, $toolBoom->error->code);
+        self::assertSame('Internal server error.', $toolBoom->error->message);
+
+        // Generator materialized in constructor supports repeated list + read
+        $listResp = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $listResp);
+        self::assertFalse($listResp->isError());
+
+        $valErr = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 3,
+                'method' => 'resources/read',
+                'params' => ['uri' => 'phrame://test/validation'],
+            ]),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $valErr);
+        self::assertInstanceOf(JsonRpcError::class, $valErr->error);
+        self::assertSame(JsonRpcError::INVALID_PARAMS, $valErr->error->code);
+
+        $coreErr = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 4,
+                'method' => 'resources/read',
+                'params' => ['uri' => 'phrame://test/core'],
+            ]),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $coreErr);
+        self::assertInstanceOf(JsonRpcError::class, $coreErr->error);
+        self::assertSame(JsonRpcError::INTERNAL_ERROR, $coreErr->error->code);
+        self::assertSame('Core read failure', $coreErr->error->message);
+
+        $runtimeErr = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 5,
+                'method' => 'resources/read',
+                'params' => ['uri' => 'phrame://test/runtime'],
+            ]),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $runtimeErr);
+        self::assertInstanceOf(JsonRpcError::class, $runtimeErr->error);
+        self::assertSame(JsonRpcError::INTERNAL_ERROR, $runtimeErr->error->code);
+        self::assertSame('Internal server error.', $runtimeErr->error->message);
+    }
+
+    /**
+     * @return array{server: McpServer, audits: AuditRepositoryInterface}
+     */
+    private function bootFullServer(): array
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new UserModule(),
+            new EntityModule(),
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        $registry = $container->get(OperationRegistry::class);
+        self::assertInstanceOf(OperationRegistry::class, $registry);
+        $bus = $container->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $audits = $container->get(AuditRepositoryInterface::class);
+        self::assertInstanceOf(AuditRepositoryInterface::class, $audits);
+
+        /** @var iterable<object> $schemaProviders */
+        $schemaProviders = $container->tagged(ConfigSchemaProviderInterface::SERVICE_TAG);
+
+        $server = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            resourceProviders: [
+                new EntityResourceProvider($registry, $bus),
+                new ConfigResourceProvider($registry, $bus, $schemaProviders),
+                new AuditResourceProvider($registry, $bus),
+            ],
+        );
+
+        return ['server' => $server, 'audits' => $audits];
+    }
+
+    /**
+     * @param array<string, mixed> $arguments
+     *
+     * @return array{isError: bool, payload: array<string, mixed>}
+     */
+    private function callTool(
+        McpServer $server,
+        ActorInterface $actor,
+        int|string $id,
+        string $name,
+        array $arguments,
+    ): array {
+        $response = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'method' => 'tools/call',
+                'params' => [
+                    'name' => $name,
+                    'arguments' => $arguments,
+                ],
+            ]),
+            $actor,
+        );
+
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+        $result = self::requireMap($response->result);
+        self::assertIsBool($result['isError']);
+        /** @var list<array{type: string, text: string}> $content */
+        $content = $result['content'];
+        self::assertCount(1, $content);
+        self::assertSame('text', $content[0]['type']);
+        $decoded = json_decode($content[0]['text'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+
+        return [
+            'isError' => $result['isError'],
+            'payload' => self::requireMap($decoded),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function readResource(
+        McpServer $server,
+        ActorInterface $actor,
+        int|string $id,
+        string $uri,
+    ): array {
+        $response = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'method' => 'resources/read',
+                'params' => ['uri' => $uri],
+            ]),
+            $actor,
+        );
+
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+        $result = self::requireMap($response->result);
+        /** @var list<array{uri: string, mimeType: string, text: string}> $contents */
+        $contents = $result['contents'];
+        self::assertCount(1, $contents);
+        self::assertSame($uri, $contents[0]['uri']);
+        self::assertSame('application/json', $contents[0]['mimeType']);
+        $decoded = json_decode($contents[0]['text'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+
+        return self::requireMap($decoded);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function requireMap(mixed $value): array
+    {
+        self::assertIsArray($value);
+        /** @var array<string, mixed> $value */
+        return $value;
+    }
+}
