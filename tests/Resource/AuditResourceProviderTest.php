@@ -8,6 +8,8 @@ use InvalidArgumentException;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationMetadata;
@@ -101,6 +103,93 @@ final class AuditResourceProviderTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         new AuditResourceProvider($registry, $this->createBus($registry), 201);
+    }
+
+    public function testListResourcesFiltersByPolicyEnforcerWithoutAuditing(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'audit.list',
+                        description: 'Query audit log',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                        requiredPermissions: ['audit.read'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['records' => [], 'count' => 0, 'limit' => 50]);
+                }
+            },
+        ]);
+
+        $auditLogger = new InMemoryAuditLogger();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: $auditLogger,
+        );
+        $actor = $this->createActor();
+
+        $denyingEnforcer = new class implements PolicyEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, operation: string, requiredPermissions: list<string>}> */
+            public array $calls = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->calls[] = [
+                    'actor' => $actor,
+                    'operation' => $operation,
+                    'requiredPermissions' => $requiredPermissions,
+                ];
+
+                throw AuthorizationException::denied($actor->id(), $operation, $requiredPermissions);
+            }
+        };
+
+        $deniedProvider = new AuditResourceProvider($registry, $bus, 50, $denyingEnforcer);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertCount(1, $denyingEnforcer->calls);
+        self::assertSame($actor, $denyingEnforcer->calls[0]['actor']);
+        self::assertSame('audit.list', $denyingEnforcer->calls[0]['operation']);
+        self::assertSame(['audit.read'], $denyingEnforcer->calls[0]['requiredPermissions']);
+
+        $allowingEnforcer = new class implements PolicyEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, operation: string, requiredPermissions: list<string>}> */
+            public array $calls = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->calls[] = [
+                    'actor' => $actor,
+                    'operation' => $operation,
+                    'requiredPermissions' => $requiredPermissions,
+                ];
+            }
+        };
+
+        $allowedProvider = new AuditResourceProvider($registry, $bus, 50, $allowingEnforcer);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(AuditResourceProvider::RECENT_URI, $resources[0]->uri);
+        self::assertCount(1, $allowingEnforcer->calls);
+        self::assertSame($actor, $allowingEnforcer->calls[0]['actor']);
+        self::assertSame('audit.list', $allowingEnforcer->calls[0]['operation']);
+        self::assertSame(['audit.read'], $allowingEnforcer->calls[0]['requiredPermissions']);
+        self::assertSame([], $auditLogger->all());
     }
 
     private function createBus(OperationRegistry $registry): OperationBus

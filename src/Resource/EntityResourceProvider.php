@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Resource;
 
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Exception\OperationNotFoundException;
@@ -26,12 +27,27 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
     public function __construct(
         private OperationRegistry $operationRegistry,
         private OperationBus $operationBus,
+        private ?PolicyEnforcerInterface $policyEnforcer = null,
     ) {}
 
     public function listResources(ActorInterface $actor): array
     {
         if (!$this->operationRegistry->has('entity.schema')) {
             return [];
+        }
+
+        if ($this->policyEnforcer !== null) {
+            $metadata = $this->operationRegistry->get('entity.schema')->metadata();
+
+            try {
+                $this->policyEnforcer->assertAllowed(
+                    $actor,
+                    $metadata->name,
+                    $metadata->requiredPermissions,
+                );
+            } catch (AuthorizationException) {
+                return [];
+            }
         }
 
         return [

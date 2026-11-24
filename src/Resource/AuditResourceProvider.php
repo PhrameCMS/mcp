@@ -6,6 +6,8 @@ namespace PhrameCms\Mcp\Resource;
 
 use InvalidArgumentException;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
@@ -24,6 +26,7 @@ final readonly class AuditResourceProvider implements McpResourceProviderInterfa
         private OperationRegistry $operationRegistry,
         private OperationBus $operationBus,
         private int $defaultLimit = 50,
+        private ?PolicyEnforcerInterface $policyEnforcer = null,
     ) {
         if ($defaultLimit < 0 || $defaultLimit > self::MAX_LIMIT) {
             throw new InvalidArgumentException(sprintf(
@@ -38,6 +41,20 @@ final readonly class AuditResourceProvider implements McpResourceProviderInterfa
     {
         if (!$this->operationRegistry->has('audit.list')) {
             return [];
+        }
+
+        if ($this->policyEnforcer !== null) {
+            $metadata = $this->operationRegistry->get('audit.list')->metadata();
+
+            try {
+                $this->policyEnforcer->assertAllowed(
+                    $actor,
+                    $metadata->name,
+                    $metadata->requiredPermissions,
+                );
+            } catch (AuthorizationException) {
+                return [];
+            }
         }
 
         return [

@@ -8,6 +8,7 @@ use Composer\InstalledVersions;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Contract\TaggedContainerInterface;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
@@ -60,6 +61,7 @@ final readonly class McpModule implements ModuleInterface
             static fn(ContainerInterface $container): EntityResourceProvider => new EntityResourceProvider(
                 operationRegistry: self::resolveTypedService($container, OperationRegistry::class),
                 operationBus: self::resolveTypedService($container, OperationBus::class),
+                policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
             ),
             [McpResourceProviderInterface::SERVICE_TAG],
         );
@@ -90,6 +92,7 @@ final readonly class McpModule implements ModuleInterface
                     operationRegistry: self::resolveTypedService($container, OperationRegistry::class),
                     operationBus: self::resolveTypedService($container, OperationBus::class),
                     schemaProviders: $schemaProviders,
+                    policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
                 );
             },
             [McpResourceProviderInterface::SERVICE_TAG],
@@ -102,6 +105,7 @@ final readonly class McpModule implements ModuleInterface
                 operationRegistry: self::resolveTypedService($container, OperationRegistry::class),
                 operationBus: self::resolveTypedService($container, OperationBus::class),
                 defaultLimit: $auditDefaultLimit,
+                policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
             ),
             [McpResourceProviderInterface::SERVICE_TAG],
         );
@@ -136,6 +140,7 @@ final readonly class McpModule implements ModuleInterface
                     serverName: $serverName,
                     serverVersion: $serverVersion,
                     protocolVersion: $protocolVersion,
+                    policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
                 );
             },
         );
@@ -172,6 +177,22 @@ final readonly class McpModule implements ModuleInterface
     }
 
     public function boot(ContainerInterface $container): void {}
+
+    /**
+     * @template T of object
+     *
+     * @param class-string<T> $type
+     *
+     * @return T|null
+     */
+    private static function resolveOptionalTypedService(ContainerInterface $container, string $type): ?object
+    {
+        if (!$container->has($type)) {
+            return null;
+        }
+
+        return self::resolveTypedService($container, $type);
+    }
 
     /**
      * @template T of object

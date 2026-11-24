@@ -7,12 +7,21 @@ namespace PhrameCms\Mcp\Tests;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use PhrameCms\Config\ConfigModule;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
+use PhrameCms\Core\Audit\InMemoryAuditLogger;
+use PhrameCms\Core\Container\ContainerBuilder;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\ContainerException;
 use PhrameCms\Core\Kernel;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationRegistry;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
 use PhrameCms\Database\DatabaseModule;
@@ -441,5 +450,215 @@ final class McpModuleTest extends TestCase
             self::assertInstanceOf(McpException::class, $e->getPrevious());
             self::assertStringContainsString(ConfigSchemaProviderInterface::SERVICE_TAG, $e->getMessage());
         }
+    }
+
+    public function testMcpModuleWiresRbacPolicyEnforcerEndToEndForDiscoveryFiltering(): void
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new UserModule(),
+            new EntityModule(),
+            new McpModule(),
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        $server = $container->get(McpServerInterface::class);
+        $audits = $container->get(AuditRepositoryInterface::class);
+
+        self::assertInstanceOf(McpServerInterface::class, $server);
+        self::assertInstanceOf(AuditRepositoryInterface::class, $audits);
+
+        $auditsBefore = count($audits->recent(200));
+
+        // 1. Restricted AI Agent Token (draft-writer scopes)
+        $draftWriter = new AuthenticatedActor(
+            id: 'agent-draft-writer',
+            type: ActorType::Agent,
+            scopes: ['schema.read', 'entity.content.article.read', 'entity.content.article.create'],
+        );
+
+        $draftToolsResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $draftWriter,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $draftToolsResponse);
+        self::assertFalse($draftToolsResponse->isError());
+        self::assertIsArray($draftToolsResponse->result);
+        /** @var list<array{name: string}> $draftTools */
+        $draftTools = $draftToolsResponse->result['tools'];
+        $draftToolNames = array_map(static fn(array $tool): string => $tool['name'], $draftTools);
+
+        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $expectedTool) {
+            self::assertContains($expectedTool, $draftToolNames);
+        }
+        foreach (['role.create', 'agent_token.create', 'user.create', 'config.set', 'bundle.create', 'audit.list'] as $hiddenTool) {
+            self::assertNotContains($hiddenTool, $draftToolNames);
+        }
+
+        $draftResourcesResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/list']),
+            $draftWriter,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $draftResourcesResponse);
+        self::assertFalse($draftResourcesResponse->isError());
+        self::assertIsArray($draftResourcesResponse->result);
+        /** @var list<array{uri: string}> $draftResources */
+        $draftResources = $draftResourcesResponse->result['resources'];
+        self::assertSame(
+            ['phrame://schema/entities'],
+            array_map(static fn(array $resource): string => $resource['uri'], $draftResources),
+        );
+
+        // 2. Config-only agent sees only phrame://schema/config
+        $configReader = new AuthenticatedActor('agent-config', ActorType::Agent, ['config.read']);
+        $configResourcesResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'resources/list']),
+            $configReader,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $configResourcesResponse);
+        self::assertIsArray($configResourcesResponse->result);
+        /** @var list<array{uri: string}> $configResources */
+        $configResources = $configResourcesResponse->result['resources'];
+        self::assertSame(
+            ['phrame://schema/config'],
+            array_map(static fn(array $resource): string => $resource['uri'], $configResources),
+        );
+
+        // 3. Audit-only agent sees only phrame://audit/recent
+        $auditReader = new AuthenticatedActor('agent-audit', ActorType::Agent, ['audit.read']);
+        $auditResourcesResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 4, 'method' => 'resources/list']),
+            $auditReader,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $auditResourcesResponse);
+        self::assertIsArray($auditResourcesResponse->result);
+        /** @var list<array{uri: string}> $auditResources */
+        $auditResources = $auditResourcesResponse->result['resources'];
+        self::assertSame(
+            ['phrame://audit/recent'],
+            array_map(static fn(array $resource): string => $resource['uri'], $auditResources),
+        );
+
+        // 4. Super-admin (*) sees all tools and all 3 resources
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+        $adminToolsResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 5, 'method' => 'tools/list']),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $adminToolsResponse);
+        self::assertIsArray($adminToolsResponse->result);
+        /** @var list<array{name: string}> $adminTools */
+        $adminTools = $adminToolsResponse->result['tools'];
+        $adminToolNames = array_map(static fn(array $tool): string => $tool['name'], $adminTools);
+
+        foreach (['entity.schema', 'entity.create', 'role.create', 'agent_token.create', 'user.create', 'config.set', 'bundle.create', 'audit.list'] as $expectedAdminTool) {
+            self::assertContains($expectedAdminTool, $adminToolNames);
+        }
+
+        $adminResourcesResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 6, 'method' => 'resources/list']),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $adminResourcesResponse);
+        self::assertIsArray($adminResourcesResponse->result);
+        /** @var list<array{uri: string}> $adminResources */
+        $adminResources = $adminResourcesResponse->result['resources'];
+        self::assertSame(
+            ['phrame://schema/entities', 'phrame://schema/config', 'phrame://audit/recent'],
+            array_map(static fn(array $resource): string => $resource['uri'], $adminResources),
+        );
+
+        // 5. Discovery calls must not emit audit entries
+        self::assertCount($auditsBefore, $audits->recent(200));
+    }
+
+    public function testMcpModuleFallsBackToNullPolicyEnforcerWhenUnregisteredInContainer(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createStubOperation('entity.schema', ['schema.read']),
+            $this->createStubOperation('config.list', ['config.read']),
+            $this->createStubOperation('audit.list', ['audit.read']),
+            $this->createStubOperation('role.create', ['role.admin']),
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+
+        $builder = new ContainerBuilder();
+        $builder->singleton(OperationRegistry::class, static fn(): OperationRegistry => $registry);
+        $builder->singleton(OperationBus::class, static fn(): OperationBus => $bus);
+        (new McpModule())->register($builder);
+
+        $container = $builder->build();
+        self::assertFalse($container->has(PolicyEnforcerInterface::class));
+
+        $server = $container->get(McpServerInterface::class);
+        self::assertInstanceOf(McpServerInterface::class, $server);
+
+        $unprivileged = new AuthenticatedActor('agent-none', ActorType::Agent, []);
+
+        $toolsResp = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $unprivileged,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $toolsResp);
+        self::assertIsArray($toolsResp->result);
+        /** @var list<array{name: string}> $tools */
+        $tools = $toolsResp->result['tools'];
+        self::assertSame(
+            ['entity.schema', 'config.list', 'audit.list', 'role.create'],
+            array_map(static fn(array $tool): string => $tool['name'], $tools),
+        );
+
+        $resourcesResp = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/list']),
+            $unprivileged,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $resourcesResp);
+        self::assertIsArray($resourcesResp->result);
+        /** @var list<array{uri: string}> $resources */
+        $resources = $resourcesResp->result['resources'];
+        self::assertSame(
+            ['phrame://schema/entities', 'phrame://schema/config', 'phrame://audit/recent'],
+            array_map(static fn(array $resource): string => $resource['uri'], $resources),
+        );
+    }
+
+    /**
+     * @param list<string> $requiredPermissions
+     */
+    private function createStubOperation(string $name, array $requiredPermissions): OperationInterface
+    {
+        return new class ($name, $requiredPermissions) implements OperationInterface {
+            /**
+             * @param list<string> $requiredPermissions
+             */
+            public function __construct(
+                private string $name,
+                private array $requiredPermissions,
+            ) {}
+
+            public function metadata(): OperationMetadata
+            {
+                return new OperationMetadata(
+                    name: $this->name,
+                    description: 'Test ' . $this->name,
+                    inputSchema: ['type' => 'object'],
+                    outputSchema: ['type' => 'object'],
+                    requiredPermissions: $this->requiredPermissions,
+                );
+            }
+
+            public function execute(array $input, ExecutionContext $context): OperationResult
+            {
+                return new OperationResult(data: ['ok' => true]);
+            }
+        };
     }
 }

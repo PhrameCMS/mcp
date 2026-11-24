@@ -8,6 +8,8 @@ use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationMetadata;
@@ -158,6 +160,82 @@ final class ConfigResourceProviderTest extends TestCase
         }
     }
 
+    public function testListResourcesFiltersByPolicyEnforcerWithoutAuditing(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'config.list',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: ['names' => [], 'count' => 0]),
+                ['config.read'],
+            ),
+        ]);
+
+        $auditLogger = new InMemoryAuditLogger();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: $auditLogger,
+        );
+        $actor = $this->createActor();
+
+        $denyingEnforcer = new class implements PolicyEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, operation: string, requiredPermissions: list<string>}> */
+            public array $calls = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->calls[] = [
+                    'actor' => $actor,
+                    'operation' => $operation,
+                    'requiredPermissions' => $requiredPermissions,
+                ];
+
+                throw AuthorizationException::denied($actor->id(), $operation, $requiredPermissions);
+            }
+        };
+
+        $deniedProvider = new ConfigResourceProvider($registry, $bus, [], $denyingEnforcer);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertCount(1, $denyingEnforcer->calls);
+        self::assertSame($actor, $denyingEnforcer->calls[0]['actor']);
+        self::assertSame('config.list', $denyingEnforcer->calls[0]['operation']);
+        self::assertSame(['config.read'], $denyingEnforcer->calls[0]['requiredPermissions']);
+
+        $allowingEnforcer = new class implements PolicyEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, operation: string, requiredPermissions: list<string>}> */
+            public array $calls = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->calls[] = [
+                    'actor' => $actor,
+                    'operation' => $operation,
+                    'requiredPermissions' => $requiredPermissions,
+                ];
+            }
+        };
+
+        $allowedProvider = new ConfigResourceProvider($registry, $bus, [], $allowingEnforcer);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(ConfigResourceProvider::SCHEMA_URI, $resources[0]->uri);
+        self::assertCount(1, $allowingEnforcer->calls);
+        self::assertSame($actor, $allowingEnforcer->calls[0]['actor']);
+        self::assertSame('config.list', $allowingEnforcer->calls[0]['operation']);
+        self::assertSame(['config.read'], $allowingEnforcer->calls[0]['requiredPermissions']);
+        self::assertSame([], $auditLogger->all());
+    }
+
     private function createBus(OperationRegistry $registry): OperationBus
     {
         return new OperationBus(
@@ -171,18 +249,25 @@ final class ConfigResourceProviderTest extends TestCase
     /**
      * @param array<string, mixed> $inputSchema
      * @param callable(array<string, mixed>, ExecutionContext): OperationResult $handler
+     * @param list<string> $requiredPermissions
      */
-    private function createOperation(string $name, array $inputSchema, callable $handler): OperationInterface
-    {
-        return new class ($name, $inputSchema, $handler) implements OperationInterface {
+    private function createOperation(
+        string $name,
+        array $inputSchema,
+        callable $handler,
+        array $requiredPermissions = [],
+    ): OperationInterface {
+        return new class ($name, $inputSchema, $handler, $requiredPermissions) implements OperationInterface {
             /**
              * @param array<string, mixed> $inputSchema
              * @param callable(array<string, mixed>, ExecutionContext): OperationResult $handler
+             * @param list<string> $requiredPermissions
              */
             public function __construct(
                 private string $name,
                 private array $inputSchema,
                 private mixed $handler,
+                private array $requiredPermissions,
             ) {}
 
             public function metadata(): OperationMetadata
@@ -192,6 +277,7 @@ final class ConfigResourceProviderTest extends TestCase
                     description: 'Test op',
                     inputSchema: $this->inputSchema,
                     outputSchema: ['type' => 'object'],
+                    requiredPermissions: $this->requiredPermissions,
                 );
             }
 

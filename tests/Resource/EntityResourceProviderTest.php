@@ -162,6 +162,82 @@ final class EntityResourceProviderTest extends TestCase
         $provider->read('phrame://content/node/article/boom', $actor);
     }
 
+    public function testListResourcesFiltersByPolicyEnforcerWithoutAuditing(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'entity.schema',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: ['schemas' => []]),
+                ['schema.read'],
+            ),
+        ]);
+
+        $auditLogger = new InMemoryAuditLogger();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: $auditLogger,
+        );
+        $actor = $this->createActor();
+
+        $denyingEnforcer = new class implements PolicyEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, operation: string, requiredPermissions: list<string>}> */
+            public array $calls = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->calls[] = [
+                    'actor' => $actor,
+                    'operation' => $operation,
+                    'requiredPermissions' => $requiredPermissions,
+                ];
+
+                throw AuthorizationException::denied($actor->id(), $operation, $requiredPermissions);
+            }
+        };
+
+        $deniedProvider = new EntityResourceProvider($registry, $bus, $denyingEnforcer);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertCount(1, $denyingEnforcer->calls);
+        self::assertSame($actor, $denyingEnforcer->calls[0]['actor']);
+        self::assertSame('entity.schema', $denyingEnforcer->calls[0]['operation']);
+        self::assertSame(['schema.read'], $denyingEnforcer->calls[0]['requiredPermissions']);
+
+        $allowingEnforcer = new class implements PolicyEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, operation: string, requiredPermissions: list<string>}> */
+            public array $calls = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->calls[] = [
+                    'actor' => $actor,
+                    'operation' => $operation,
+                    'requiredPermissions' => $requiredPermissions,
+                ];
+            }
+        };
+
+        $allowedProvider = new EntityResourceProvider($registry, $bus, $allowingEnforcer);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(EntityResourceProvider::SCHEMA_URI, $resources[0]->uri);
+        self::assertCount(1, $allowingEnforcer->calls);
+        self::assertSame($actor, $allowingEnforcer->calls[0]['actor']);
+        self::assertSame('entity.schema', $allowingEnforcer->calls[0]['operation']);
+        self::assertSame(['schema.read'], $allowingEnforcer->calls[0]['requiredPermissions']);
+        self::assertSame([], $auditLogger->all());
+    }
+
     public function testReadPropagatesAuthorizationException(): void
     {
         $registry = new OperationRegistry([

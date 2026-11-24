@@ -6,6 +6,8 @@ namespace PhrameCms\Mcp\Resource;
 
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
@@ -31,6 +33,7 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
         private OperationRegistry $operationRegistry,
         private OperationBus $operationBus,
         iterable $schemaProviders = [],
+        private ?PolicyEnforcerInterface $policyEnforcer = null,
     ) {
         $providers = [];
         foreach ($schemaProviders as $provider) {
@@ -45,6 +48,20 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
     {
         if (!$this->operationRegistry->has('config.list')) {
             return [];
+        }
+
+        if ($this->policyEnforcer !== null) {
+            $metadata = $this->operationRegistry->get('config.list')->metadata();
+
+            try {
+                $this->policyEnforcer->assertAllowed(
+                    $actor,
+                    $metadata->name,
+                    $metadata->requiredPermissions,
+                );
+            } catch (AuthorizationException) {
+                return [];
+            }
         }
 
         return [

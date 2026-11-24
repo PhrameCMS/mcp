@@ -5,13 +5,14 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Server;
 
 use PhrameCms\Core\Contract\ActorInterface;
-use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Exception\OperationNotFoundException;
 use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
@@ -42,6 +43,7 @@ final readonly class McpServer implements McpServerInterface
         private string $serverName = 'phramecms-mcp',
         private string $serverVersion = '0.1.0',
         private string $protocolVersion = '2025-03-26',
+        private ?PolicyEnforcerInterface $policyEnforcer = null,
     ) {
         $providers = [];
         foreach ($resourceProviders as $provider) {
@@ -66,7 +68,7 @@ final readonly class McpServer implements McpServerInterface
                 ),
             ),
             'ping' => JsonRpcResponse::success($request->id, new stdClass()),
-            'tools/list' => $this->handleToolsList($request),
+            'tools/list' => $this->handleToolsList($request, $actor),
             'tools/call' => $this->handleToolsCall($request, $actor),
             'resources/list' => $this->handleResourcesList($request, $actor),
             'resources/read' => $this->handleResourcesRead($request, $actor),
@@ -95,12 +97,26 @@ final readonly class McpServer implements McpServerInterface
         ]);
     }
 
-    private function handleToolsList(JsonRpcRequest $request): JsonRpcResponse
+    private function handleToolsList(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
     {
         $tools = [];
 
         foreach ($this->operationRegistry->all() as $operation) {
-            $tools[] = $this->buildToolDefinition($operation)->toArray();
+            $metadata = $operation->metadata();
+
+            if ($this->policyEnforcer !== null) {
+                try {
+                    $this->policyEnforcer->assertAllowed(
+                        $actor,
+                        $metadata->name,
+                        $metadata->requiredPermissions,
+                    );
+                } catch (AuthorizationException) {
+                    continue;
+                }
+            }
+
+            $tools[] = $this->buildToolDefinition($metadata)->toArray();
         }
 
         return JsonRpcResponse::success($request->id, [
@@ -108,9 +124,8 @@ final readonly class McpServer implements McpServerInterface
         ]);
     }
 
-    private function buildToolDefinition(OperationInterface $operation): ToolDefinition
+    private function buildToolDefinition(OperationMetadata $metadata): ToolDefinition
     {
-        $metadata = $operation->metadata();
         $inputSchema = $metadata->inputSchema;
 
         if ($inputSchema === []) {
