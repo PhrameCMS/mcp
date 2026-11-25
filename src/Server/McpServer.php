@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Server;
 
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\CoreException;
@@ -116,7 +117,11 @@ final readonly class McpServer implements McpServerInterface
         foreach ($this->operationRegistry->all() as $operation) {
             $metadata = $operation->metadata();
 
-            if ($this->policyEnforcer !== null) {
+            if ($this->policyEnforcer instanceof OperationVisibilityEnforcerInterface) {
+                if (!$this->policyEnforcer->canDiscover($actor, $metadata)) {
+                    continue;
+                }
+            } elseif ($this->policyEnforcer !== null) {
                 try {
                     $this->policyEnforcer->assertAllowed(
                         $actor,

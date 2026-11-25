@@ -10,6 +10,7 @@ use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\CoreException;
@@ -834,6 +835,164 @@ final class McpServerTest extends TestCase
         self::assertSame(['role.create', 'agent_token.create', 'entity.schema', 'entity.create'], $unfilteredNames);
     }
 
+    public function testToolsListDelegatesToOperationVisibilityEnforcerForDynamicPermissionTools(): void
+    {
+        // Register denied dynamic-permission operations BEFORE visible operations to guard against break/continue bugs.
+        $registry = new OperationRegistry([
+            $this->createStubOperation('config.set', [], ['config.write']),
+            $this->createStubOperation('entity.delete', [], ['entity.*.*.delete']),
+            $this->createStubOperation('role.create', ['role.admin'], []),
+            $this->createStubOperation('config.get', [], ['config.read']),
+            $this->createStubOperation('auth.whoami', [], []),
+        ]);
+
+        $auditLogger = new InMemoryAuditLogger();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: $auditLogger,
+        );
+
+        $enforcer = new class implements OperationVisibilityEnforcerInterface {
+            /** @var list<array{actor: ActorInterface, metadata: OperationMetadata}> */
+            public array $discoverCalls = [];
+
+            public int $assertAllowedCalls = 0;
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->assertAllowedCalls++;
+            }
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->discoverCalls[] = [
+                    'actor' => $actor,
+                    'metadata' => $metadata,
+                ];
+
+                if ($metadata->requiredPermissions !== []) {
+                    foreach ($metadata->requiredPermissions as $permission) {
+                        if (!in_array($permission, $actor->scopes(), true)) {
+                            return false;
+                        }
+                    }
+                }
+
+                if ($metadata->discoveryPermissionPatterns === []) {
+                    return true;
+                }
+
+                foreach ($metadata->discoveryPermissionPatterns as $pattern) {
+                    if (in_array($pattern, $actor->scopes(), true)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        };
+
+        $server = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            policyEnforcer: $enforcer,
+        );
+
+        // Read-only config token: sees config.get + open auth.whoami, hides config.set, entity.delete, role.create.
+        $readOnlyActor = new AuthenticatedActor('agent-config-reader', ActorType::Agent, ['config.read']);
+        $readOnlyResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $readOnlyActor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $readOnlyResponse);
+        self::assertFalse($readOnlyResponse->isError());
+
+        /** @var list<array{name: string}> $readOnlyTools */
+        $readOnlyTools = self::requireMap($readOnlyResponse->result)['tools'];
+        $readOnlyNames = array_map(static fn(array $tool): string => $tool['name'], $readOnlyTools);
+        self::assertSame(['config.get', 'auth.whoami'], $readOnlyNames);
+
+        // Verify strict delegation to canDiscover() with full OperationMetadata, zero assertAllowed() calls, zero audits.
+        self::assertSame(0, $enforcer->assertAllowedCalls);
+        self::assertCount(5, $enforcer->discoverCalls);
+        self::assertSame($readOnlyActor, $enforcer->discoverCalls[0]['actor']);
+        self::assertSame('config.set', $enforcer->discoverCalls[0]['metadata']->name);
+        self::assertSame([], $enforcer->discoverCalls[0]['metadata']->requiredPermissions);
+        self::assertSame(['config.write'], $enforcer->discoverCalls[0]['metadata']->discoveryPermissionPatterns);
+        self::assertSame('auth.whoami', $enforcer->discoverCalls[4]['metadata']->name);
+        self::assertSame([], $enforcer->discoverCalls[4]['metadata']->requiredPermissions);
+        self::assertSame([], $enforcer->discoverCalls[4]['metadata']->discoveryPermissionPatterns);
+        self::assertSame([], $auditLogger->all());
+
+        // Zero-scope actor still sees open operations (auth.whoami with []/[]), while dynamic-permission tools are hidden.
+        $zeroScopeActor = new AuthenticatedActor('agent-zero', ActorType::Agent, []);
+        self::assertSame(['auth.whoami'], $this->listToolNames($server, $zeroScopeActor, 2));
+        self::assertSame(0, $enforcer->assertAllowedCalls);
+        self::assertSame([], $auditLogger->all());
+    }
+
+    public function testToolsListReturnsEmptyToolsArrayWhenCanDiscoverDeniesAllOperations(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createStubOperation('config.set', [], ['config.write']),
+            $this->createStubOperation('auth.whoami', [], []),
+        ]);
+
+        $auditLogger = new InMemoryAuditLogger();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: $auditLogger,
+        );
+
+        $denyAllVisibility = new class implements OperationVisibilityEnforcerInterface {
+            public int $discoverCalls = 0;
+            public int $assertAllowedCalls = 0;
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $this->assertAllowedCalls++;
+            }
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->discoverCalls++;
+
+                return false;
+            }
+        };
+
+        $server = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            policyEnforcer: $denyAllVisibility,
+        );
+
+        $actor = new AuthenticatedActor('agent-denied', ActorType::Agent, []);
+        $response = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $actor,
+        );
+
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+        self::assertSame(['tools' => []], $response->result);
+        self::assertSame(2, $denyAllVisibility->discoverCalls);
+        self::assertSame(0, $denyAllVisibility->assertAllowedCalls);
+        self::assertSame([], $auditLogger->all());
+    }
+
     public function testToolsAndResourcesListFilterWithRbacPolicyEnforcerWithoutAuditing(): void
     {
         $booted = $this->bootFullServer(withPolicyEnforcer: true);
@@ -1184,16 +1343,22 @@ final class McpServerTest extends TestCase
 
     /**
      * @param list<string> $requiredPermissions
+     * @param list<string> $discoveryPermissionPatterns
      */
-    private function createStubOperation(string $name, array $requiredPermissions): OperationInterface
-    {
-        return new class ($name, $requiredPermissions) implements OperationInterface {
+    private function createStubOperation(
+        string $name,
+        array $requiredPermissions,
+        array $discoveryPermissionPatterns = [],
+    ): OperationInterface {
+        return new class ($name, $requiredPermissions, $discoveryPermissionPatterns) implements OperationInterface {
             /**
              * @param list<string> $requiredPermissions
+             * @param list<string> $discoveryPermissionPatterns
              */
             public function __construct(
                 private string $name,
                 private array $requiredPermissions,
+                private array $discoveryPermissionPatterns,
             ) {}
 
             public function metadata(): OperationMetadata
@@ -1204,6 +1369,7 @@ final class McpServerTest extends TestCase
                     inputSchema: ['type' => 'object'],
                     outputSchema: ['type' => 'object'],
                     requiredPermissions: $this->requiredPermissions,
+                    discoveryPermissionPatterns: $this->discoveryPermissionPatterns,
                 );
             }
 
