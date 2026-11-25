@@ -36,6 +36,7 @@ use PhrameCms\Mcp\Protocol\ResourceContent;
 use PhrameCms\Mcp\Protocol\ResourceDefinition;
 use PhrameCms\Mcp\Resource\ConfigResourceProvider;
 use PhrameCms\Mcp\Resource\ProposalResourceProvider;
+use PhrameCms\Mcp\Server\McpServer;
 use PhrameCms\Mcp\Transport\HttpMcpHandler;
 use PhrameCms\Mcp\Transport\StdioTransport;
 use PhrameCms\Routing\HttpKernel;
@@ -132,6 +133,7 @@ final class McpModuleTest extends TestCase
         self::assertInstanceOf(JsonRpcResponse::class, $init);
         self::assertIsArray($init->result);
         self::assertSame(['name' => 'custom-mcp', 'version' => '1.2.3'], $init->result['serverInfo']);
+        self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, $init->result['instructions']);
 
         $resources = $server->handle(
             JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/list']),
@@ -880,6 +882,68 @@ final class McpModuleTest extends TestCase
         $decoded = json_decode($text, true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($decoded);
         self::assertSame(ProposalResourceProvider::DEFAULT_LIMIT, $decoded['limit']);
+    }
+
+    public function testMcpModuleForwardsDefaultCustomAndOmittedInstructionsToMcpServer(): void
+    {
+        $allowAllModule = new class implements ModuleInterface {
+            public function name(): string
+            {
+                return 'test.allow_all';
+            }
+
+            public function dependencies(): array
+            {
+                return [];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(AllowAllPolicyEnforcer::class, AllowAllPolicyEnforcer::class);
+                $builder->alias(PolicyEnforcerInterface::class, AllowAllPolicyEnforcer::class);
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $actor = new AuthenticatedActor('agent-module-init', ActorType::Agent, ['*']);
+        $request = JsonRpcRequest::fromArray([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => 'initialize',
+        ]);
+
+        // 1. Default McpModule forwards McpServer::DEFAULT_INSTRUCTIONS.
+        $defaultKernel = new Kernel([new McpModule(), $allowAllModule]);
+        $defaultKernel->boot();
+        $defaultServer = $defaultKernel->container()->get(McpServerInterface::class);
+        self::assertInstanceOf(McpServerInterface::class, $defaultServer);
+        $defaultInit = $defaultServer->handle($request, $actor);
+        self::assertInstanceOf(JsonRpcResponse::class, $defaultInit);
+        self::assertIsArray($defaultInit->result);
+        self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, $defaultInit->result['instructions']);
+
+        // 2. Custom instructions passed to McpModule are forwarded and trimmed by McpServer.
+        $customKernel = new Kernel([new McpModule(instructions: "  Custom PhrameCMS module instructions.\n"), $allowAllModule]);
+        $customKernel->boot();
+        $customServer = $customKernel->container()->get(McpServerInterface::class);
+        self::assertInstanceOf(McpServerInterface::class, $customServer);
+        $customInit = $customServer->handle($request, $actor);
+        self::assertInstanceOf(JsonRpcResponse::class, $customInit);
+        self::assertIsArray($customInit->result);
+        self::assertSame('Custom PhrameCMS module instructions.', $customInit->result['instructions']);
+
+        // 3. Null and whitespace-only instructions passed to McpModule omit the key in initialize.
+        foreach ([null, '', '   '] as $omittedInstructions) {
+            $omittedKernel = new Kernel([new McpModule(instructions: $omittedInstructions), $allowAllModule]);
+            $omittedKernel->boot();
+            $omittedServer = $omittedKernel->container()->get(McpServerInterface::class);
+            self::assertInstanceOf(McpServerInterface::class, $omittedServer);
+            $omittedInit = $omittedServer->handle($request, $actor);
+            self::assertInstanceOf(JsonRpcResponse::class, $omittedInit);
+            self::assertIsArray($omittedInit->result);
+            self::assertArrayNotHasKey('instructions', $omittedInit->result);
+        }
     }
 
     /**

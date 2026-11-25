@@ -85,6 +85,7 @@ final class McpServerTest extends TestCase
         $initResult = self::requireMap($initResponse->result);
         self::assertSame('2025-03-26', $initResult['protocolVersion']);
         self::assertSame(['name' => 'phramecms-mcp', 'version' => '0.1.0'], $initResult['serverInfo']);
+        self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, $initResult['instructions']);
 
         // 2. notifications/initialized (notification -> null; with id -> INVALID_REQUEST)
         self::assertNull($server->handle(
@@ -1038,6 +1039,100 @@ final class McpServerTest extends TestCase
         );
         self::assertInstanceOf(JsonRpcResponse::class, $unknown);
         self::assertSame(JsonRpcError::INVALID_PARAMS, $unknown->error?->code);
+    }
+
+    public function testInitializeIncludesDefaultPhrameCmsInstructions(): void
+    {
+        $registry = new OperationRegistry();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('agent-init', ActorType::Agent, ['*']);
+
+        $response = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'initialize',
+                'params' => ['protocolVersion' => '2025-03-26'],
+            ]),
+            $actor,
+        );
+
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+        $result = self::requireMap($response->result);
+        self::assertArrayHasKey('instructions', $result);
+        $instructions = $result['instructions'];
+        self::assertIsString($instructions);
+        self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, $instructions);
+        self::assertSame(trim($instructions), $instructions);
+        self::assertStringContainsString('PhrameCMS', $instructions);
+        self::assertStringContainsString('auth.whoami', $instructions);
+        self::assertStringContainsString('config.list', $instructions);
+        self::assertStringContainsString('entity.schema', $instructions);
+        self::assertStringContainsString('phrame://schema/entities', $instructions);
+        self::assertStringContainsString('phrame://schema/config', $instructions);
+        self::assertStringContainsString('dry_run', $instructions);
+        self::assertStringContainsString('idempotency_key', $instructions);
+    }
+
+    public function testInitializeCustomInstructionsAreTrimmedAndEmptyOrNullOmitted(): void
+    {
+        $registry = new OperationRegistry();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $actor = new AuthenticatedActor('agent-init', ActorType::Agent, ['*']);
+        $request = JsonRpcRequest::fromArray([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => 'initialize',
+        ]);
+
+        // Custom instructions with surrounding whitespace are trimmed verbatim.
+        $trimmedServer = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            instructions: "  \tUse PhrameCMS carefully.\n  ",
+        );
+        $trimmedResponse = $trimmedServer->handle($request, $actor);
+        self::assertInstanceOf(JsonRpcResponse::class, $trimmedResponse);
+        $trimmedResult = self::requireMap($trimmedResponse->result);
+        self::assertSame('Use PhrameCMS carefully.', $trimmedResult['instructions']);
+
+        // Exact custom instructions without padding are preserved verbatim.
+        $exactServer = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            instructions: 'Custom MCP instructions',
+        );
+        $exactResponse = $exactServer->handle($request, $actor);
+        self::assertInstanceOf(JsonRpcResponse::class, $exactResponse);
+        $exactResult = self::requireMap($exactResponse->result);
+        self::assertSame('Custom MCP instructions', $exactResult['instructions']);
+
+        // Null, empty string, and whitespace-only instructions omit the key entirely.
+        foreach ([null, '', "   \t\n\r  "] as $omittedInstructions) {
+            $server = new McpServer(
+                operationRegistry: $registry,
+                operationBus: $bus,
+                instructions: $omittedInstructions,
+            );
+            $response = $server->handle($request, $actor);
+            self::assertInstanceOf(JsonRpcResponse::class, $response);
+            self::assertFalse($response->isError());
+            $result = self::requireMap($response->result);
+            self::assertArrayNotHasKey('instructions', $result);
+            self::assertStringNotContainsString('"instructions"', json_encode($response->toArray(), JSON_THROW_ON_ERROR));
+        }
     }
 
     /**

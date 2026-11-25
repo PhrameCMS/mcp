@@ -27,6 +27,8 @@ use Throwable;
 
 final readonly class McpServer implements McpServerInterface
 {
+    public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth.whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config.list and content schemas via entity.schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries.';
+
     private const int RESOURCE_NOT_FOUND_CODE = -32002;
     private const int AUTHORIZATION_ERROR_CODE = -32003;
 
@@ -44,6 +46,7 @@ final readonly class McpServer implements McpServerInterface
         private string $serverVersion = '0.1.0',
         private string $protocolVersion = '2025-03-26',
         private ?PolicyEnforcerInterface $policyEnforcer = null,
+        private ?string $instructions = self::DEFAULT_INSTRUCTIONS,
     ) {
         $providers = [];
         foreach ($resourceProviders as $provider) {
@@ -84,7 +87,7 @@ final readonly class McpServer implements McpServerInterface
 
     private function handleInitialize(JsonRpcRequest $request): JsonRpcResponse
     {
-        return JsonRpcResponse::success($request->id, [
+        $result = [
             'protocolVersion' => $this->protocolVersion,
             'capabilities' => [
                 'tools' => new stdClass(),
@@ -94,7 +97,16 @@ final readonly class McpServer implements McpServerInterface
                 'name' => $this->serverName,
                 'version' => $this->serverVersion,
             ],
-        ]);
+        ];
+
+        if ($this->instructions !== null) {
+            $trimmedInstructions = trim($this->instructions);
+            if ($trimmedInstructions !== '') {
+                $result['instructions'] = $trimmedInstructions;
+            }
+        }
+
+        return JsonRpcResponse::success($request->id, $result);
     }
 
     private function handleToolsList(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse

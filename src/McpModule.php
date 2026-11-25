@@ -41,6 +41,7 @@ final readonly class McpModule implements ModuleInterface
         private string $httpPath = self::DEFAULT_HTTP_PATH,
         private int $auditDefaultLimit = 50,
         private int $proposalDefaultLimit = ProposalResourceProvider::DEFAULT_LIMIT,
+        private ?string $instructions = McpServer::DEFAULT_INSTRUCTIONS,
     ) {}
 
     public function name(): string
@@ -127,10 +128,11 @@ final readonly class McpModule implements ModuleInterface
         $serverName = $this->serverName;
         $serverVersion = $this->serverVersion;
         $protocolVersion = $this->protocolVersion;
+        $instructions = $this->instructions;
 
         $builder->singleton(
             McpServer::class,
-            static function (ContainerInterface $container) use ($serverName, $serverVersion, $protocolVersion): McpServer {
+            static function (ContainerInterface $container) use ($serverName, $serverVersion, $protocolVersion, $instructions): McpServer {
                 $resourceProviders = [];
                 if ($container instanceof TaggedContainerInterface) {
                     foreach ($container->tagged(McpResourceProviderInterface::SERVICE_TAG) as $provider) {
@@ -155,6 +157,7 @@ final readonly class McpModule implements ModuleInterface
                     serverVersion: $serverVersion,
                     protocolVersion: $protocolVersion,
                     policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
+                    instructions: $instructions,
                 );
             },
         );
