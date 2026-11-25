@@ -35,6 +35,7 @@ use PhrameCms\Mcp\Protocol\JsonRpcResponse;
 use PhrameCms\Mcp\Protocol\ResourceContent;
 use PhrameCms\Mcp\Protocol\ResourceDefinition;
 use PhrameCms\Mcp\Resource\ConfigResourceProvider;
+use PhrameCms\Mcp\Resource\ProposalResourceProvider;
 use PhrameCms\Mcp\Transport\HttpMcpHandler;
 use PhrameCms\Mcp\Transport\StdioTransport;
 use PhrameCms\Routing\HttpKernel;
@@ -493,7 +494,7 @@ final class McpModuleTest extends TestCase
         foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $expectedTool) {
             self::assertContains($expectedTool, $draftToolNames);
         }
-        foreach (['role.create', 'agent_token.create', 'user.create', 'config.set', 'bundle.create', 'audit.list'] as $hiddenTool) {
+        foreach (['role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
             self::assertNotContains($hiddenTool, $draftToolNames);
         }
 
@@ -628,6 +629,257 @@ final class McpModuleTest extends TestCase
             ['phrame://schema/entities', 'phrame://schema/config', 'phrame://audit/recent'],
             array_map(static fn(array $resource): string => $resource['uri'], $resources),
         );
+    }
+
+    public function testMcpModuleExposesProposalResourcesWithRbacWhenProposalListIsRegistered(): void
+    {
+        $fakeProposalModule = new class implements ModuleInterface {
+            public function name(): string
+            {
+                return 'test.fake_proposal';
+            }
+
+            public function dependencies(): array
+            {
+                return [];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(
+                    'test.operation.proposal_list',
+                    static fn(): OperationInterface => new class implements OperationInterface {
+                        public function metadata(): OperationMetadata
+                        {
+                            return new OperationMetadata(
+                                name: 'proposal.list',
+                                description: 'List change proposals.',
+                                inputSchema: [
+                                    'type' => 'object',
+                                    'properties' => [
+                                        'status' => ['type' => 'string', 'enum' => ['pending', 'approved', 'rejected', 'cancelled']],
+                                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 200],
+                                    ],
+                                    'additionalProperties' => false,
+                                ],
+                                outputSchema: ['type' => 'object'],
+                                requiredPermissions: ['proposal.read'],
+                            );
+                        }
+
+                        public function execute(array $input, ExecutionContext $context): OperationResult
+                        {
+                            $status = $input['status'] ?? null;
+                            $items = $status === 'pending'
+                                ? [['id' => 'p-1', 'status' => 'pending', 'reviewNote' => null]]
+                                : [
+                                    ['id' => 'p-1', 'status' => 'pending', 'reviewNote' => null],
+                                    ['id' => 'p-2', 'status' => 'rejected', 'reviewNote' => 'Needs clearer title.'],
+                                ];
+
+                            return new OperationResult(data: [
+                                'items' => $items,
+                                'total' => count($items),
+                                'limit' => $input['limit'] ?? 50,
+                                'offset' => 0,
+                                'counts' => ['pending' => 1, 'rejected' => 1],
+                            ]);
+                        }
+                    },
+                    [OperationRegistry::OPERATION_TAG],
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new UserModule(),
+            $fakeProposalModule,
+            new McpModule(proposalDefaultLimit: 12),
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        $server = $container->get(McpServerInterface::class);
+        $audits = $container->get(AuditRepositoryInterface::class);
+        self::assertInstanceOf(McpServerInterface::class, $server);
+        self::assertInstanceOf(AuditRepositoryInterface::class, $audits);
+
+        $auditsBefore = count($audits->recent(200));
+
+        $proposalReader = new AuthenticatedActor('agent-proposals', ActorType::Agent, ['proposal.read']);
+        $unauthorized = new AuthenticatedActor('agent-no-proposals', ActorType::Agent, ['config.read']);
+
+        // 1. Authorized actor sees both proposal resources in resources/list without emitting audit records
+        $allowedList = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'resources/list']),
+            $proposalReader,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $allowedList);
+        self::assertFalse($allowedList->isError());
+        self::assertIsArray($allowedList->result);
+        /** @var list<array{uri: string}> $allowedResources */
+        $allowedResources = $allowedList->result['resources'];
+        self::assertSame(
+            [ProposalResourceProvider::PENDING_URI, ProposalResourceProvider::RECENT_URI],
+            array_map(static fn(array $resource): string => $resource['uri'], $allowedResources),
+        );
+
+        // 2. Unauthorized actor does not see proposal resources in resources/list
+        $deniedList = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/list']),
+            $unauthorized,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $deniedList);
+        self::assertFalse($deniedList->isError());
+        self::assertIsArray($deniedList->result);
+        /** @var list<array{uri: string}> $deniedResources */
+        $deniedResources = $deniedList->result['resources'];
+        self::assertSame([], $deniedResources);
+        self::assertCount($auditsBefore, $audits->recent(200));
+
+        // 3. Authorized actor reads both /pending and /recent with configured limit (12)
+        $pendingResp = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 3,
+                'method' => 'resources/read',
+                'params' => ['uri' => ProposalResourceProvider::PENDING_URI],
+            ]),
+            $proposalReader,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $pendingResp);
+        self::assertFalse($pendingResp->isError());
+        self::assertIsArray($pendingResp->result);
+        self::assertIsArray($pendingResp->result['contents']);
+        self::assertIsArray($pendingResp->result['contents'][0]);
+        $pendingText = $pendingResp->result['contents'][0]['text'];
+        self::assertIsString($pendingText);
+        $pendingPayload = json_decode($pendingText, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($pendingPayload);
+        self::assertSame(12, $pendingPayload['limit']);
+        self::assertSame(1, $pendingPayload['total']);
+        self::assertSame([['id' => 'p-1', 'status' => 'pending', 'reviewNote' => null]], $pendingPayload['items']);
+
+        $recentResp = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 4,
+                'method' => 'resources/read',
+                'params' => ['uri' => ProposalResourceProvider::RECENT_URI],
+            ]),
+            $proposalReader,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $recentResp);
+        self::assertFalse($recentResp->isError());
+        self::assertIsArray($recentResp->result);
+        self::assertIsArray($recentResp->result['contents']);
+        self::assertIsArray($recentResp->result['contents'][0]);
+        $recentText = $recentResp->result['contents'][0]['text'];
+        self::assertIsString($recentText);
+        $recentPayload = json_decode($recentText, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($recentPayload);
+        self::assertSame(12, $recentPayload['limit']);
+        self::assertSame(2, $recentPayload['total']);
+        self::assertStringContainsString('Needs clearer title.', $recentText);
+
+        // 4. Unauthorized actor receives authorization error (-32003) on direct resources/read
+        foreach ([ProposalResourceProvider::PENDING_URI, ProposalResourceProvider::RECENT_URI] as $uri) {
+            $deniedRead = $server->handle(
+                JsonRpcRequest::fromArray([
+                    'jsonrpc' => '2.0',
+                    'id' => 'denied-' . $uri,
+                    'method' => 'resources/read',
+                    'params' => ['uri' => $uri],
+                ]),
+                $unauthorized,
+            );
+            self::assertInstanceOf(JsonRpcResponse::class, $deniedRead);
+            self::assertTrue($deniedRead->isError());
+            self::assertSame(-32003, $deniedRead->error?->code);
+            self::assertIsArray($deniedRead->error->data);
+            self::assertSame($uri, $deniedRead->error->data['uri']);
+            self::assertSame('proposal.list', $deniedRead->error->data['operation']);
+            self::assertSame(['proposal.read'], $deniedRead->error->data['required_permissions']);
+        }
+    }
+
+    public function testMcpModuleProposalProviderDefaultsLimitAndFallsBackToNullPolicyEnforcer(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'proposal.list',
+                        description: 'List change proposals.',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                        requiredPermissions: ['proposal.read'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: [
+                        'items' => [],
+                        'total' => 0,
+                        'limit' => $input['limit'] ?? 0,
+                    ]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+
+        $builder = new ContainerBuilder();
+        $builder->singleton(OperationRegistry::class, static fn(): OperationRegistry => $registry);
+        $builder->singleton(OperationBus::class, static fn(): OperationBus => $bus);
+        (new McpModule())->register($builder);
+
+        $container = $builder->build();
+        $server = $container->get(McpServerInterface::class);
+        self::assertInstanceOf(McpServerInterface::class, $server);
+
+        $actor = new AuthenticatedActor('agent-none', ActorType::Agent, []);
+        $listResp = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'resources/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $listResp);
+        self::assertIsArray($listResp->result);
+        /** @var list<array{uri: string}> $resources */
+        $resources = $listResp->result['resources'];
+        self::assertSame(
+            [ProposalResourceProvider::PENDING_URI, ProposalResourceProvider::RECENT_URI],
+            array_map(static fn(array $resource): string => $resource['uri'], $resources),
+        );
+
+        $readResp = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 2,
+                'method' => 'resources/read',
+                'params' => ['uri' => ProposalResourceProvider::RECENT_URI],
+            ]),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $readResp);
+        self::assertIsArray($readResp->result);
+        self::assertIsArray($readResp->result['contents']);
+        self::assertIsArray($readResp->result['contents'][0]);
+        $text = $readResp->result['contents'][0]['text'];
+        self::assertIsString($text);
+        $decoded = json_decode($text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame(ProposalResourceProvider::DEFAULT_LIMIT, $decoded['limit']);
     }
 
     /**

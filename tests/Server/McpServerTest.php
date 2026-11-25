@@ -36,6 +36,7 @@ use PhrameCms\Mcp\Protocol\ResourceDefinition;
 use PhrameCms\Mcp\Resource\AuditResourceProvider;
 use PhrameCms\Mcp\Resource\ConfigResourceProvider;
 use PhrameCms\Mcp\Resource\EntityResourceProvider;
+use PhrameCms\Mcp\Resource\ProposalResourceProvider;
 use PhrameCms\Mcp\Server\McpServer;
 use PhrameCms\User\Contract\AuditRepositoryInterface;
 use PhrameCms\User\Contract\RoleRepositoryInterface;
@@ -870,7 +871,7 @@ final class McpServerTest extends TestCase
         foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $expectedTool) {
             self::assertContains($expectedTool, $restrictedToolNames);
         }
-        foreach (['role.create', 'agent_token.create', 'user.create', 'config.set', 'bundle.create', 'audit.list'] as $hiddenTool) {
+        foreach (['role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
             self::assertNotContains($hiddenTool, $restrictedToolNames);
         }
         self::assertSame(['phrame://schema/entities'], $this->listResourceUris($server, $restrictedAgent, 2));
@@ -899,6 +900,144 @@ final class McpServerTest extends TestCase
 
         // Zero audit entries created for discovery/filtering.
         self::assertCount($auditsBefore, $audits->recent(200));
+    }
+
+    public function testProposalResourcesWithMcpServerAbsentAuthorizedAndDenied(): void
+    {
+        $actorWithPerm = new AuthenticatedActor('agent-reader', ActorType::Agent, ['proposal.read']);
+        $actorWithoutPerm = new AuthenticatedActor('agent-none', ActorType::Agent, []);
+
+        // 1. When proposal.list is absent, resources/list is empty and direct read returns -32002
+        $emptyRegistry = new OperationRegistry();
+        $emptyBus = new OperationBus(
+            registry: $emptyRegistry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $serverWithoutOp = new McpServer(
+            operationRegistry: $emptyRegistry,
+            operationBus: $emptyBus,
+            resourceProviders: [new ProposalResourceProvider($emptyRegistry, $emptyBus)],
+        );
+
+        self::assertSame([], $this->listResourceUris($serverWithoutOp, $actorWithPerm, 1));
+        $missingOpRead = $serverWithoutOp->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 2,
+                'method' => 'resources/read',
+                'params' => ['uri' => ProposalResourceProvider::PENDING_URI],
+            ]),
+            $actorWithPerm,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $missingOpRead);
+        self::assertSame(-32002, $missingOpRead->error?->code);
+
+        // 2. When proposal.list is registered with PolicyEnforcerInterface
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'proposal.list',
+                        description: 'List change proposals.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'status' => ['type' => 'string'],
+                                'limit' => ['type' => 'integer'],
+                            ],
+                            'additionalProperties' => false,
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        requiredPermissions: ['proposal.read'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    $isPending = ($input['status'] ?? null) === 'pending';
+
+                    return new OperationResult(data: [
+                        'items' => $isPending
+                            ? [['id' => 'prop-1', 'status' => 'pending']]
+                            : [
+                                ['id' => 'prop-1', 'status' => 'pending'],
+                                ['id' => 'prop-2', 'status' => 'rejected', 'reviewNote' => 'Update copy'],
+                            ],
+                        'total' => $isPending ? 1 : 2,
+                        'limit' => $input['limit'] ?? 50,
+                    ]);
+                }
+            },
+        ]);
+
+        $scopeEnforcer = new class implements PolicyEnforcerInterface {
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                foreach ($requiredPermissions as $permission) {
+                    if (!in_array($permission, $actor->scopes(), true)) {
+                        throw AuthorizationException::denied($actor->id(), $operation, $requiredPermissions);
+                    }
+                }
+            }
+        };
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: $scopeEnforcer,
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            resourceProviders: [new ProposalResourceProvider($registry, $bus, policyEnforcer: $scopeEnforcer)],
+            policyEnforcer: $scopeEnforcer,
+        );
+
+        self::assertSame(
+            [ProposalResourceProvider::PENDING_URI, ProposalResourceProvider::RECENT_URI],
+            $this->listResourceUris($server, $actorWithPerm, 3),
+        );
+        self::assertSame([], $this->listResourceUris($server, $actorWithoutPerm, 4));
+
+        $pending = $this->readResource($server, $actorWithPerm, 5, ProposalResourceProvider::PENDING_URI);
+        self::assertSame(1, $pending['total']);
+        self::assertSame(ProposalResourceProvider::DEFAULT_LIMIT, $pending['limit']);
+
+        $recent = $this->readResource($server, $actorWithPerm, 6, ProposalResourceProvider::RECENT_URI);
+        self::assertSame(2, $recent['total']);
+        self::assertSame(ProposalResourceProvider::DEFAULT_LIMIT, $recent['limit']);
+
+        $denied = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 7,
+                'method' => 'resources/read',
+                'params' => ['uri' => ProposalResourceProvider::RECENT_URI],
+            ]),
+            $actorWithoutPerm,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $denied);
+        self::assertSame(-32003, $denied->error?->code);
+
+        $unknown = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 8,
+                'method' => 'resources/read',
+                'params' => ['uri' => 'phrame://proposals/unknown'],
+            ]),
+            $actorWithPerm,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $unknown);
+        self::assertSame(JsonRpcError::INVALID_PARAMS, $unknown->error?->code);
     }
 
     /**

@@ -18,6 +18,7 @@ use PhrameCms\Mcp\Exception\McpException;
 use PhrameCms\Mcp\Resource\AuditResourceProvider;
 use PhrameCms\Mcp\Resource\ConfigResourceProvider;
 use PhrameCms\Mcp\Resource\EntityResourceProvider;
+use PhrameCms\Mcp\Resource\ProposalResourceProvider;
 use PhrameCms\Mcp\Server\McpServer;
 use PhrameCms\Mcp\Transport\HttpMcpHandler;
 use PhrameCms\Mcp\Transport\McpRouteProvider;
@@ -39,6 +40,7 @@ final readonly class McpModule implements ModuleInterface
         private string $protocolVersion = '2025-03-26',
         private string $httpPath = self::DEFAULT_HTTP_PATH,
         private int $auditDefaultLimit = 50,
+        private int $proposalDefaultLimit = ProposalResourceProvider::DEFAULT_LIMIT,
     ) {}
 
     public function name(): string
@@ -105,6 +107,18 @@ final readonly class McpModule implements ModuleInterface
                 operationRegistry: self::resolveTypedService($container, OperationRegistry::class),
                 operationBus: self::resolveTypedService($container, OperationBus::class),
                 defaultLimit: $auditDefaultLimit,
+                policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
+            ),
+            [McpResourceProviderInterface::SERVICE_TAG],
+        );
+
+        $proposalDefaultLimit = $this->proposalDefaultLimit;
+        $builder->singleton(
+            ProposalResourceProvider::class,
+            static fn(ContainerInterface $container): ProposalResourceProvider => new ProposalResourceProvider(
+                operationRegistry: self::resolveTypedService($container, OperationRegistry::class),
+                operationBus: self::resolveTypedService($container, OperationBus::class),
+                defaultLimit: $proposalDefaultLimit,
                 policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
             ),
             [McpResourceProviderInterface::SERVICE_TAG],
