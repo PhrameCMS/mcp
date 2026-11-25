@@ -361,4 +361,64 @@ final class StdioTransportTest extends TestCase
             fclose($error);
         }
     }
+
+    public function testToolsListEncodesEmptyInputSchemaPropertiesAsJsonObjectOnWire(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'auth.whoami',
+                        description: 'Inspect authenticated actor.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [],
+                            'additionalProperties' => false,
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(['actor' => $context->actor->id()]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+
+        $input = fopen('php://memory', 'r+b');
+        $output = fopen('php://memory', 'r+b');
+        $error = fopen('php://memory', 'r+b');
+        self::assertIsResource($input);
+        self::assertIsResource($output);
+        self::assertIsResource($error);
+
+        fwrite($input, '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' . "\n");
+        rewind($input);
+
+        $transport = new StdioTransport($server, $input, $output, $error);
+        $transport->run(new AuthenticatedActor('agent-stdio', ActorType::Agent, ['*']));
+
+        rewind($output);
+        $rawOutput = stream_get_contents($output);
+        self::assertIsString($rawOutput);
+
+        fclose($input);
+        fclose($output);
+        fclose($error);
+
+        self::assertStringContainsString('"properties":{}', $rawOutput);
+        self::assertStringNotContainsString('"properties":[]', $rawOutput);
+    }
 }

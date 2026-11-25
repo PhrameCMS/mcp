@@ -493,10 +493,10 @@ final class McpModuleTest extends TestCase
         $draftTools = $draftToolsResponse->result['tools'];
         $draftToolNames = array_map(static fn(array $tool): string => $tool['name'], $draftTools);
 
-        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $expectedTool) {
+        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.revisions', 'entity.references', 'auth.whoami'] as $expectedTool) {
             self::assertContains($expectedTool, $draftToolNames);
         }
-        foreach (['role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
+        foreach (['entity.update', 'entity.delete', 'entity.transition', 'role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
             self::assertNotContains($hiddenTool, $draftToolNames);
         }
 

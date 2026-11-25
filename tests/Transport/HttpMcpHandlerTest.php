@@ -251,6 +251,63 @@ final class HttpMcpHandlerTest extends TestCase
         self::assertSame('', (string) $notifResponse->getBody());
     }
 
+    public function testToolsListEncodesEmptyInputSchemaPropertiesAsJsonObjectOnWire(): void
+    {
+        $factory = new Psr17Factory();
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'auth.whoami',
+                        description: 'Inspect authenticated actor.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [],
+                            'additionalProperties' => false,
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(['actor' => $context->actor->id()]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+
+        $handler = new HttpMcpHandler(
+            server: new McpServer($registry, $bus),
+            responseFactory: $factory,
+            streamFactory: $factory,
+        );
+
+        $request = $factory
+            ->createServerRequest('POST', '/mcp')
+            ->withAttribute(
+                HttpMcpHandler::ACTOR_ATTRIBUTE,
+                new AuthenticatedActor('agent-http', ActorType::Agent, ['*']),
+            )
+            ->withBody($factory->createStream('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'));
+
+        $response = $handler->handle($request);
+        $rawBody = (string) $response->getBody();
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertStringContainsString('"properties":{}', $rawBody);
+        self::assertStringNotContainsString('"properties":[]', $rawBody);
+    }
+
     private function createHandler(Psr17Factory $factory): HttpMcpHandler
     {
         $registry = new OperationRegistry([

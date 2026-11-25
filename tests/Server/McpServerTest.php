@@ -46,6 +46,7 @@ use PhrameCms\User\Security\AuthenticatedActor;
 use PhrameCms\User\UserModule;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use stdClass;
 
 final class McpServerTest extends TestCase
 {
@@ -1026,12 +1027,12 @@ final class McpServerTest extends TestCase
 
         $auditsBefore = count($audits->recent(200));
 
-        // Restricted agent sees entity.schema + dynamic entity.* tools, omits privileged tools.
+        // Restricted agent sees entity.schema + matching read/create entity.* tools + auth.whoami, omits ungranted & privileged tools.
         $restrictedToolNames = $this->listToolNames($server, $restrictedAgent, 1);
-        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $expectedTool) {
+        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.revisions', 'entity.references', 'auth.whoami'] as $expectedTool) {
             self::assertContains($expectedTool, $restrictedToolNames);
         }
-        foreach (['role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
+        foreach (['entity.update', 'entity.delete', 'entity.transition', 'role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
             self::assertNotContains($hiddenTool, $restrictedToolNames);
         }
         self::assertSame(['phrame://schema/entities'], $this->listResourceUris($server, $restrictedAgent, 2));
@@ -1046,11 +1047,12 @@ final class McpServerTest extends TestCase
             $this->listResourceUris($server, $adminAgent, 4),
         );
 
-        // Human with matching role sees config.list + audit.list + dynamic entity.* and config/audit resources.
+        // Human with matching role sees config.list + audit.list + auth.whoami and config/audit resources, omits ungranted entity.* tools.
         $humanToolNames = $this->listToolNames($server, $humanAuditor, 5);
         self::assertContains('config.list', $humanToolNames);
         self::assertContains('audit.list', $humanToolNames);
-        self::assertContains('entity.get', $humanToolNames);
+        self::assertContains('auth.whoami', $humanToolNames);
+        self::assertNotContains('entity.get', $humanToolNames);
         self::assertNotContains('entity.schema', $humanToolNames);
         self::assertNotContains('role.create', $humanToolNames);
         self::assertSame(
@@ -1396,6 +1398,254 @@ final class McpServerTest extends TestCase
         $tools = self::requireMap($response->result)['tools'];
 
         return array_map(static fn(array $tool): string => $tool['name'], $tools);
+    }
+
+    public function testToolsListNormalizesEmptySchemaObjectMapsToJsonObjects(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'auth.whoami',
+                        description: 'Zero-argument operation matching auth.whoami schema.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [],
+                            'additionalProperties' => false,
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(['ok' => true]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'health.ping',
+                        description: 'Operation with empty inputSchema fallback and no dry_run.',
+                        inputSchema: [],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(['ok' => true]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'dryrun.empty_props',
+                        description: 'Operation with empty properties and supportsDryRun true.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(['ok' => true], dryRun: $context->dryRun);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'nested.complex',
+                        description: 'Operation exercising nested schema maps, combinators, items, and arrays.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'required' => ['mode'],
+                            'properties' => [
+                                'mode' => [
+                                    'type' => ['string', 'null'],
+                                    'enum' => ['fast', 'full'],
+                                ],
+                                'empty_obj' => [
+                                    'type' => 'object',
+                                    'properties' => [],
+                                    'patternProperties' => [],
+                                ],
+                                'extra_map' => [
+                                    'type' => 'object',
+                                    'additionalProperties' => [
+                                        'type' => 'object',
+                                        'properties' => [],
+                                    ],
+                                ],
+                                'single_items' => [
+                                    'type' => 'array',
+                                    'items' => [
+                                        'type' => 'object',
+                                        'properties' => [],
+                                    ],
+                                ],
+                                'tuple_items' => [
+                                    'type' => 'array',
+                                    'items' => [
+                                        [
+                                            'type' => 'object',
+                                            'properties' => [],
+                                        ],
+                                    ],
+                                    'prefixItems' => [
+                                        [
+                                            'type' => 'object',
+                                            'properties' => [],
+                                        ],
+                                    ],
+                                ],
+                                'union' => [
+                                    'anyOf' => [
+                                        true,
+                                        ['type' => 'object', 'properties' => []],
+                                    ],
+                                    'oneOf' => [
+                                        ['type' => 'object', 'properties' => []],
+                                    ],
+                                    'allOf' => [
+                                        ['type' => 'object', 'properties' => []],
+                                    ],
+                                ],
+                            ],
+                            '$defs' => [],
+                            'definitions' => [],
+                            'dependentSchemas' => [],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(['ok' => true]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('actor-1', ActorType::Agent, ['*']);
+
+        $response = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+
+        $encoded = json_encode($response->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        $decoded = json_decode($encoded, false, 512, JSON_THROW_ON_ERROR);
+        self::assertInstanceOf(stdClass::class, $decoded);
+        self::assertInstanceOf(stdClass::class, $decoded->result);
+        self::assertIsArray($decoded->result->tools);
+        self::assertCount(4, $decoded->result->tools);
+
+        // 1. auth.whoami: empty properties encodes as {}
+        $whoami = $decoded->result->tools[0];
+        self::assertInstanceOf(stdClass::class, $whoami);
+        self::assertSame('auth.whoami', $whoami->name);
+        self::assertInstanceOf(stdClass::class, $whoami->inputSchema);
+        self::assertSame('object', $whoami->inputSchema->type);
+        self::assertInstanceOf(stdClass::class, $whoami->inputSchema->properties);
+        self::assertSame([], get_object_vars($whoami->inputSchema->properties));
+        self::assertFalse($whoami->inputSchema->additionalProperties);
+
+        // 2. health.ping: empty inputSchema fallback encodes properties as {}
+        $ping = $decoded->result->tools[1];
+        self::assertInstanceOf(stdClass::class, $ping);
+        self::assertSame('health.ping', $ping->name);
+        self::assertInstanceOf(stdClass::class, $ping->inputSchema);
+        self::assertSame('object', $ping->inputSchema->type);
+        self::assertInstanceOf(stdClass::class, $ping->inputSchema->properties);
+        self::assertSame([], get_object_vars($ping->inputSchema->properties));
+
+        // 3. dryrun.empty_props: supportsDryRun injects dry_run + idempotency_key as JSON object
+        $dryRunTool = $decoded->result->tools[2];
+        self::assertInstanceOf(stdClass::class, $dryRunTool);
+        self::assertSame('dryrun.empty_props', $dryRunTool->name);
+        self::assertInstanceOf(stdClass::class, $dryRunTool->inputSchema);
+        self::assertInstanceOf(stdClass::class, $dryRunTool->inputSchema->properties);
+        self::assertObjectHasProperty('dry_run', $dryRunTool->inputSchema->properties);
+        self::assertObjectHasProperty('idempotency_key', $dryRunTool->inputSchema->properties);
+
+        // 4. nested.complex: nested object-map keywords encode as {}, array keywords stay arrays
+        $nested = $decoded->result->tools[3];
+        self::assertInstanceOf(stdClass::class, $nested);
+        self::assertSame('nested.complex', $nested->name);
+        $schema = $nested->inputSchema;
+        self::assertInstanceOf(stdClass::class, $schema);
+        self::assertSame(['mode'], $schema->required);
+        self::assertInstanceOf(stdClass::class, $schema->{'$defs'});
+        self::assertSame([], get_object_vars($schema->{'$defs'}));
+        self::assertInstanceOf(stdClass::class, $schema->definitions);
+        self::assertSame([], get_object_vars($schema->definitions));
+        self::assertInstanceOf(stdClass::class, $schema->dependentSchemas);
+        self::assertSame([], get_object_vars($schema->dependentSchemas));
+
+        $props = $schema->properties;
+        self::assertInstanceOf(stdClass::class, $props);
+        self::assertInstanceOf(stdClass::class, $props->mode);
+        self::assertSame(['string', 'null'], $props->mode->type);
+        self::assertSame(['fast', 'full'], $props->mode->enum);
+
+        self::assertInstanceOf(stdClass::class, $props->empty_obj);
+        self::assertInstanceOf(stdClass::class, $props->empty_obj->properties);
+        self::assertSame([], get_object_vars($props->empty_obj->properties));
+        self::assertInstanceOf(stdClass::class, $props->empty_obj->patternProperties);
+        self::assertSame([], get_object_vars($props->empty_obj->patternProperties));
+
+        self::assertInstanceOf(stdClass::class, $props->extra_map);
+        self::assertInstanceOf(stdClass::class, $props->extra_map->additionalProperties);
+        self::assertInstanceOf(stdClass::class, $props->extra_map->additionalProperties->properties);
+
+        self::assertInstanceOf(stdClass::class, $props->single_items);
+        self::assertInstanceOf(stdClass::class, $props->single_items->items);
+        self::assertInstanceOf(stdClass::class, $props->single_items->items->properties);
+
+        self::assertInstanceOf(stdClass::class, $props->tuple_items);
+        self::assertIsArray($props->tuple_items->items);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->items[0]);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->items[0]->properties);
+        self::assertIsArray($props->tuple_items->prefixItems);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->prefixItems[0]);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->prefixItems[0]->properties);
+
+        self::assertInstanceOf(stdClass::class, $props->union);
+        self::assertIsArray($props->union->anyOf);
+        self::assertTrue($props->union->anyOf[0]);
+        self::assertInstanceOf(stdClass::class, $props->union->anyOf[1]);
+        self::assertInstanceOf(stdClass::class, $props->union->anyOf[1]->properties);
+        self::assertIsArray($props->union->oneOf);
+        self::assertInstanceOf(stdClass::class, $props->union->oneOf[0]);
+        self::assertInstanceOf(stdClass::class, $props->union->oneOf[0]->properties);
+        self::assertIsArray($props->union->allOf);
+        self::assertInstanceOf(stdClass::class, $props->union->allOf[0]);
+        self::assertInstanceOf(stdClass::class, $props->union->allOf[0]->properties);
     }
 
     /**

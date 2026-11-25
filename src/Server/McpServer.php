@@ -33,6 +33,23 @@ final readonly class McpServer implements McpServerInterface
     private const int RESOURCE_NOT_FOUND_CODE = -32002;
     private const int AUTHORIZATION_ERROR_CODE = -32003;
 
+    /** @var list<string> */
+    private const array SCHEMA_OBJECT_MAP_KEYWORDS = [
+        'properties',
+        'patternProperties',
+        '$defs',
+        'definitions',
+        'dependentSchemas',
+    ];
+
+    /** @var list<string> */
+    private const array SCHEMA_LIST_KEYWORDS = [
+        'anyOf',
+        'oneOf',
+        'allOf',
+        'prefixItems',
+    ];
+
     /** @var list<McpResourceProviderInterface> */
     private array $resourceProviders;
 
@@ -177,6 +194,8 @@ final readonly class McpServer implements McpServerInterface
             $inputSchema['properties'] = $properties;
         }
 
+        $inputSchema = self::normalizeJsonSchema($inputSchema);
+
         return new ToolDefinition(
             name: $metadata->name,
             description: $metadata->description,
@@ -186,6 +205,63 @@ final readonly class McpServer implements McpServerInterface
                 'destructiveHint' => $metadata->mutatesState,
             ],
         );
+    }
+
+    /**
+     * Recursively normalizes empty JSON Schema object-map keywords (e.g. `properties: []`)
+     * to `stdClass` so `json_encode()` emits `{}` instead of `[]` in `tools/list` responses.
+     *
+     * @param array<string, mixed> $schema
+     *
+     * @return array<string, mixed>
+     */
+    private static function normalizeJsonSchema(array $schema): array
+    {
+        $normalized = [];
+
+        foreach ($schema as $key => $value) {
+            if (in_array($key, self::SCHEMA_OBJECT_MAP_KEYWORDS, true) && is_array($value)) {
+                $normalized[$key] = $value === []
+                    ? new stdClass()
+                    : array_map(self::normalizeSubSchema(...), $value);
+
+                continue;
+            }
+
+            if (in_array($key, self::SCHEMA_LIST_KEYWORDS, true) && is_array($value)) {
+                $normalized[$key] = array_map(self::normalizeSubSchema(...), $value);
+
+                continue;
+            }
+
+            if ($key === 'items' && is_array($value)) {
+                $normalized[$key] = array_is_list($value)
+                    ? array_map(self::normalizeSubSchema(...), $value)
+                    : self::normalizeSubSchema($value);
+
+                continue;
+            }
+
+            if ($key === 'additionalProperties' && is_array($value)) {
+                $normalized[$key] = self::normalizeSubSchema($value);
+
+                continue;
+            }
+
+            $normalized[$key] = $value;
+        }
+
+        return $normalized;
+    }
+
+    private static function normalizeSubSchema(mixed $value): mixed
+    {
+        if (!is_array($value) || array_is_list($value)) {
+            return $value;
+        }
+
+        /** @var array<string, mixed> $value */
+        return self::normalizeJsonSchema($value);
     }
 
     private function handleToolsCall(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
