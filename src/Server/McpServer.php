@@ -18,6 +18,7 @@ use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
 use PhrameCms\Mcp\Contract\McpServerInterface;
+use PhrameCms\Mcp\Exception\McpException;
 use PhrameCms\Mcp\Exception\ResourceNotFoundException;
 use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
@@ -28,8 +29,9 @@ use Throwable;
 
 final readonly class McpServer implements McpServerInterface
 {
-    public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth.whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config.list and content schemas via entity.schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries.';
+    public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth_whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config_list and content schemas via entity_schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries.';
 
+    private const int MAX_TOOL_NAME_LENGTH = 64;
     private const int RESOURCE_NOT_FOUND_CODE = -32002;
     private const int AUTHORIZATION_ERROR_CODE = -32003;
 
@@ -129,6 +131,7 @@ final readonly class McpServer implements McpServerInterface
 
     private function handleToolsList(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
     {
+        $this->buildToolNameMap();
         $tools = [];
 
         foreach ($this->operationRegistry->all() as $operation) {
@@ -150,7 +153,7 @@ final readonly class McpServer implements McpServerInterface
                 }
             }
 
-            $tools[] = $this->buildToolDefinition($metadata)->toArray();
+            $tools[] = $this->buildToolDefinition($metadata, self::toToolName($metadata->name))->toArray();
         }
 
         return JsonRpcResponse::success($request->id, [
@@ -158,7 +161,7 @@ final readonly class McpServer implements McpServerInterface
         ]);
     }
 
-    private function buildToolDefinition(OperationMetadata $metadata): ToolDefinition
+    private function buildToolDefinition(OperationMetadata $metadata, string $toolName): ToolDefinition
     {
         $inputSchema = $metadata->inputSchema;
 
@@ -197,7 +200,7 @@ final readonly class McpServer implements McpServerInterface
         $inputSchema = self::normalizeJsonSchema($inputSchema);
 
         return new ToolDefinition(
-            name: $metadata->name,
+            name: $toolName,
             description: $metadata->description,
             inputSchema: $inputSchema,
             annotations: [
@@ -205,6 +208,57 @@ final readonly class McpServer implements McpServerInterface
                 'destructiveHint' => $metadata->mutatesState,
             ],
         );
+    }
+
+    /**
+     * Maps exposed MCP-safe tool names to canonical OperationRegistry operation names.
+     *
+     * @return array<string, string>
+     */
+    private function buildToolNameMap(): array
+    {
+        $toolToOperation = [];
+
+        foreach ($this->operationRegistry->all() as $operation) {
+            $operationName = $operation->metadata()->name;
+            $toolName = self::toToolName($operationName);
+
+            if (isset($toolToOperation[$toolName])) {
+                throw new McpException(sprintf(
+                    'MCP tool name collision: operations "%s" and "%s" both map to "%s".',
+                    $toolToOperation[$toolName],
+                    $operationName,
+                    $toolName,
+                ));
+            }
+
+            $toolToOperation[$toolName] = $operationName;
+        }
+
+        return $toolToOperation;
+    }
+
+    private function resolveOperationName(string $requestedName): string
+    {
+        $toolToOperation = $this->buildToolNameMap();
+
+        return $toolToOperation[$requestedName] ?? $requestedName;
+    }
+
+    private static function toToolName(string $operationName): string
+    {
+        $sanitized = (string) preg_replace('/[^a-zA-Z0-9_-]/', '_', $operationName);
+
+        if (strlen($sanitized) > self::MAX_TOOL_NAME_LENGTH) {
+            throw new McpException(sprintf(
+                'MCP tool name "%s" (from operation "%s") exceeds %d characters.',
+                $sanitized,
+                $operationName,
+                self::MAX_TOOL_NAME_LENGTH,
+            ));
+        }
+
+        return $sanitized;
     }
 
     /**
@@ -330,6 +384,8 @@ final readonly class McpServer implements McpServerInterface
             $input[(string) $key] = $value;
         }
 
+        $operationName = $this->resolveOperationName($name);
+
         $context = new ExecutionContext(
             actor: $actor,
             correlationId: bin2hex(random_bytes(16)),
@@ -339,12 +395,12 @@ final readonly class McpServer implements McpServerInterface
 
         try {
             $result = $this->operationBus->execute(new OperationRequest(
-                operation: $name,
+                operation: $operationName,
                 input: $input,
                 context: $context,
             ));
 
-            $isMutating = $this->operationRegistry->get($name)->metadata()->mutatesState;
+            $isMutating = $this->operationRegistry->get($operationName)->metadata()->mutatesState;
             $data = $result->data;
             $hasDuplicateDataDiff = $result->diff !== null
                 && array_key_exists('diff', $data)
@@ -355,7 +411,7 @@ final readonly class McpServer implements McpServerInterface
             }
 
             $payload = [
-                'operation' => $name,
+                'operation' => $operationName,
                 'dry_run' => $result->dryRun,
                 'data' => $data,
             ];
@@ -387,7 +443,7 @@ final readonly class McpServer implements McpServerInterface
                 new JsonRpcError(
                     JsonRpcError::INVALID_PARAMS,
                     $e->getMessage(),
-                    ['operation' => $name],
+                    ['operation' => $operationName],
                 ),
             );
         } catch (AuthorizationException $e) {
@@ -396,7 +452,7 @@ final readonly class McpServer implements McpServerInterface
                 [
                     'error' => 'authorization_denied',
                     'message' => $e->getMessage(),
-                    'operation' => $e->operation() ?? $name,
+                    'operation' => $e->operation() ?? $operationName,
                     'actor_id' => $e->actorId() ?? $actor->id(),
                     'required_permissions' => $e->requiredPermissions(),
                 ],
@@ -410,7 +466,7 @@ final readonly class McpServer implements McpServerInterface
                 [
                     'error' => 'validation_failed',
                     'message' => $validation['message'],
-                    'operation' => $name,
+                    'operation' => $operationName,
                     'errors' => $validation['errors'],
                     'errorsByPath' => $validation['errorsByPath'],
                 ],
@@ -422,7 +478,7 @@ final readonly class McpServer implements McpServerInterface
                 [
                     'error' => 'operation_failed',
                     'message' => $e->getMessage(),
-                    'operation' => $name,
+                    'operation' => $operationName,
                     'exception' => $e::class,
                 ],
                 isError: true,

@@ -29,6 +29,7 @@ use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
+use PhrameCms\Mcp\Exception\McpException;
 use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
 use PhrameCms\Mcp\Protocol\JsonRpcResponse;
@@ -133,13 +134,17 @@ final class McpServerTest extends TestCase
             $toolsByName[$name] = $tool;
         }
 
-        self::assertArrayHasKey('entity.create', $toolsByName);
-        self::assertArrayHasKey('entity.get', $toolsByName);
-        self::assertArrayHasKey('config.set', $toolsByName);
-        self::assertArrayHasKey('audit.list', $toolsByName);
+        self::assertArrayHasKey('entity_create', $toolsByName);
+        self::assertArrayHasKey('entity_get', $toolsByName);
+        self::assertArrayHasKey('config_set', $toolsByName);
+        self::assertArrayHasKey('audit_list', $toolsByName);
+
+        foreach (array_keys($toolsByName) as $exposedName) {
+            self::assertMatchesRegularExpression('/^[a-zA-Z0-9_-]{1,64}$/', $exposedName);
+        }
 
         // Mutating + supportsDryRun tool gets dry_run, idempotency_key, and destructiveHint: true
-        $createSchema = self::requireMap($toolsByName['entity.create']['inputSchema']);
+        $createSchema = self::requireMap($toolsByName['entity_create']['inputSchema']);
         $createProps = self::requireMap($createSchema['properties']);
         self::assertSame([
             'type' => 'boolean',
@@ -151,14 +156,14 @@ final class McpServerTest extends TestCase
             'minLength' => 1,
             'description' => 'Optional idempotency key for safe live-execution retries.',
         ], $createProps['idempotency_key']);
-        self::assertSame(['readOnlyHint' => false, 'destructiveHint' => true], $toolsByName['entity.create']['annotations']);
+        self::assertSame(['readOnlyHint' => false, 'destructiveHint' => true], $toolsByName['entity_create']['annotations']);
 
         // Read-only + !supportsDryRun tool does NOT get dry_run / idempotency_key
-        $getSchema = self::requireMap($toolsByName['entity.get']['inputSchema']);
+        $getSchema = self::requireMap($toolsByName['entity_get']['inputSchema']);
         $getProps = self::requireMap($getSchema['properties']);
         self::assertArrayNotHasKey('dry_run', $getProps);
         self::assertArrayNotHasKey('idempotency_key', $getProps);
-        self::assertSame(['readOnlyHint' => true, 'destructiveHint' => false], $toolsByName['entity.get']['annotations']);
+        self::assertSame(['readOnlyHint' => true, 'destructiveHint' => false], $toolsByName['entity_get']['annotations']);
 
         // 5. tools/call with dry_run: true -> zero persistence
         $dryRunType = $this->callTool($server, $adminAgent, 4, 'entity_type.create', [
@@ -371,7 +376,7 @@ final class McpServerTest extends TestCase
         self::assertCount(2, $tools);
 
         $echoTool = $tools[0];
-        self::assertSame('custom.echo', $echoTool['name']);
+        self::assertSame('custom_echo', $echoTool['name']);
         $echoSchema = self::requireMap($echoTool['inputSchema']);
         self::assertSame('object', $echoSchema['type']);
         $echoProps = self::requireMap($echoSchema['properties']);
@@ -802,7 +807,7 @@ final class McpServerTest extends TestCase
         /** @var list<array{name: string}> $filteredTools */
         $filteredTools = self::requireMap($filteredResponse->result)['tools'];
         $filteredNames = array_map(static fn(array $tool): string => $tool['name'], $filteredTools);
-        self::assertSame(['entity.schema', 'entity.create'], $filteredNames);
+        self::assertSame(['entity_schema', 'entity_create'], $filteredNames);
 
         // Verify exact PolicyEnforcerInterface delegation and zero audit records emitted.
         self::assertCount(4, $enforcer->calls);
@@ -833,7 +838,7 @@ final class McpServerTest extends TestCase
         /** @var list<array{name: string}> $unfilteredTools */
         $unfilteredTools = self::requireMap($unfilteredResponse->result)['tools'];
         $unfilteredNames = array_map(static fn(array $tool): string => $tool['name'], $unfilteredTools);
-        self::assertSame(['role.create', 'agent_token.create', 'entity.schema', 'entity.create'], $unfilteredNames);
+        self::assertSame(['role_create', 'agent_token_create', 'entity_schema', 'entity_create'], $unfilteredNames);
     }
 
     public function testToolsListDelegatesToOperationVisibilityEnforcerForDynamicPermissionTools(): void
@@ -917,7 +922,7 @@ final class McpServerTest extends TestCase
         /** @var list<array{name: string}> $readOnlyTools */
         $readOnlyTools = self::requireMap($readOnlyResponse->result)['tools'];
         $readOnlyNames = array_map(static fn(array $tool): string => $tool['name'], $readOnlyTools);
-        self::assertSame(['config.get', 'auth.whoami'], $readOnlyNames);
+        self::assertSame(['config_get', 'auth_whoami'], $readOnlyNames);
 
         // Verify strict delegation to canDiscover() with full OperationMetadata, zero assertAllowed() calls, zero audits.
         self::assertSame(0, $enforcer->assertAllowedCalls);
@@ -933,7 +938,7 @@ final class McpServerTest extends TestCase
 
         // Zero-scope actor still sees open operations (auth.whoami with []/[]), while dynamic-permission tools are hidden.
         $zeroScopeActor = new AuthenticatedActor('agent-zero', ActorType::Agent, []);
-        self::assertSame(['auth.whoami'], $this->listToolNames($server, $zeroScopeActor, 2));
+        self::assertSame(['auth_whoami'], $this->listToolNames($server, $zeroScopeActor, 2));
         self::assertSame(0, $enforcer->assertAllowedCalls);
         self::assertSame([], $auditLogger->all());
     }
@@ -1027,19 +1032,19 @@ final class McpServerTest extends TestCase
 
         $auditsBefore = count($audits->recent(200));
 
-        // Restricted agent sees entity.schema + matching read/create entity.* tools + auth.whoami, omits ungranted & privileged tools.
+        // Restricted agent sees entity_schema + matching read/create entity_* tools + auth_whoami, omits ungranted & privileged tools.
         $restrictedToolNames = $this->listToolNames($server, $restrictedAgent, 1);
-        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.revisions', 'entity.references', 'auth.whoami'] as $expectedTool) {
+        foreach (['entity_schema', 'entity_create', 'entity_get', 'entity_list', 'entity_revisions', 'entity_references', 'auth_whoami'] as $expectedTool) {
             self::assertContains($expectedTool, $restrictedToolNames);
         }
-        foreach (['entity.update', 'entity.delete', 'entity.transition', 'role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
+        foreach (['entity_update', 'entity_delete', 'entity_transition', 'role_create', 'agent_token_create', 'user_create', 'config_import', 'bundle_create', 'audit_list'] as $hiddenTool) {
             self::assertNotContains($hiddenTool, $restrictedToolNames);
         }
         self::assertSame(['phrame://schema/entities'], $this->listResourceUris($server, $restrictedAgent, 2));
 
         // Super-admin sees all privileged tools and all 3 built-in resources.
         $adminToolNames = $this->listToolNames($server, $adminAgent, 3);
-        foreach (['entity.schema', 'entity.create', 'role.create', 'agent_token.create', 'user.create', 'config.set', 'bundle.create', 'audit.list'] as $expectedAdminTool) {
+        foreach (['entity_schema', 'entity_create', 'role_create', 'agent_token_create', 'user_create', 'config_set', 'bundle_create', 'audit_list'] as $expectedAdminTool) {
             self::assertContains($expectedAdminTool, $adminToolNames);
         }
         self::assertSame(
@@ -1047,14 +1052,14 @@ final class McpServerTest extends TestCase
             $this->listResourceUris($server, $adminAgent, 4),
         );
 
-        // Human with matching role sees config.list + audit.list + auth.whoami and config/audit resources, omits ungranted entity.* tools.
+        // Human with matching role sees config_list + audit_list + auth_whoami and config/audit resources, omits ungranted entity_* tools.
         $humanToolNames = $this->listToolNames($server, $humanAuditor, 5);
-        self::assertContains('config.list', $humanToolNames);
-        self::assertContains('audit.list', $humanToolNames);
-        self::assertContains('auth.whoami', $humanToolNames);
-        self::assertNotContains('entity.get', $humanToolNames);
-        self::assertNotContains('entity.schema', $humanToolNames);
-        self::assertNotContains('role.create', $humanToolNames);
+        self::assertContains('config_list', $humanToolNames);
+        self::assertContains('audit_list', $humanToolNames);
+        self::assertContains('auth_whoami', $humanToolNames);
+        self::assertNotContains('entity_get', $humanToolNames);
+        self::assertNotContains('entity_schema', $humanToolNames);
+        self::assertNotContains('role_create', $humanToolNames);
         self::assertSame(
             ['phrame://schema/config', 'phrame://audit/recent'],
             $this->listResourceUris($server, $humanAuditor, 6),
@@ -1233,9 +1238,9 @@ final class McpServerTest extends TestCase
         self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, $instructions);
         self::assertSame(trim($instructions), $instructions);
         self::assertStringContainsString('PhrameCMS', $instructions);
-        self::assertStringContainsString('auth.whoami', $instructions);
-        self::assertStringContainsString('config.list', $instructions);
-        self::assertStringContainsString('entity.schema', $instructions);
+        self::assertStringContainsString('auth_whoami', $instructions);
+        self::assertStringContainsString('config_list', $instructions);
+        self::assertStringContainsString('entity_schema', $instructions);
         self::assertStringContainsString('phrame://schema/entities', $instructions);
         self::assertStringContainsString('phrame://schema/config', $instructions);
         self::assertStringContainsString('dry_run', $instructions);
@@ -1565,38 +1570,38 @@ final class McpServerTest extends TestCase
         self::assertIsArray($decoded->result->tools);
         self::assertCount(4, $decoded->result->tools);
 
-        // 1. auth.whoami: empty properties encodes as {}
+        // 1. auth_whoami: empty properties encodes as {}
         $whoami = $decoded->result->tools[0];
         self::assertInstanceOf(stdClass::class, $whoami);
-        self::assertSame('auth.whoami', $whoami->name);
+        self::assertSame('auth_whoami', $whoami->name);
         self::assertInstanceOf(stdClass::class, $whoami->inputSchema);
         self::assertSame('object', $whoami->inputSchema->type);
         self::assertInstanceOf(stdClass::class, $whoami->inputSchema->properties);
         self::assertSame([], get_object_vars($whoami->inputSchema->properties));
         self::assertFalse($whoami->inputSchema->additionalProperties);
 
-        // 2. health.ping: empty inputSchema fallback encodes properties as {}
+        // 2. health_ping: empty inputSchema fallback encodes properties as {}
         $ping = $decoded->result->tools[1];
         self::assertInstanceOf(stdClass::class, $ping);
-        self::assertSame('health.ping', $ping->name);
+        self::assertSame('health_ping', $ping->name);
         self::assertInstanceOf(stdClass::class, $ping->inputSchema);
         self::assertSame('object', $ping->inputSchema->type);
         self::assertInstanceOf(stdClass::class, $ping->inputSchema->properties);
         self::assertSame([], get_object_vars($ping->inputSchema->properties));
 
-        // 3. dryrun.empty_props: supportsDryRun injects dry_run + idempotency_key as JSON object
+        // 3. dryrun_empty_props: supportsDryRun injects dry_run + idempotency_key as JSON object
         $dryRunTool = $decoded->result->tools[2];
         self::assertInstanceOf(stdClass::class, $dryRunTool);
-        self::assertSame('dryrun.empty_props', $dryRunTool->name);
+        self::assertSame('dryrun_empty_props', $dryRunTool->name);
         self::assertInstanceOf(stdClass::class, $dryRunTool->inputSchema);
         self::assertInstanceOf(stdClass::class, $dryRunTool->inputSchema->properties);
         self::assertObjectHasProperty('dry_run', $dryRunTool->inputSchema->properties);
         self::assertObjectHasProperty('idempotency_key', $dryRunTool->inputSchema->properties);
 
-        // 4. nested.complex: nested object-map keywords encode as {}, array keywords stay arrays
+        // 4. nested_complex: nested object-map keywords encode as {}, array keywords stay arrays
         $nested = $decoded->result->tools[3];
         self::assertInstanceOf(stdClass::class, $nested);
-        self::assertSame('nested.complex', $nested->name);
+        self::assertSame('nested_complex', $nested->name);
         $schema = $nested->inputSchema;
         self::assertInstanceOf(stdClass::class, $schema);
         self::assertSame(['mode'], $schema->required);
@@ -1847,6 +1852,203 @@ final class McpServerTest extends TestCase
         self::assertFalse($readonlyDupDry['isError']);
         self::assertArrayNotHasKey('diff', self::requireMap($readonlyDupDry['payload']['data']));
         self::assertSame(['before' => null, 'after' => ['ok' => true]], $readonlyDupDry['payload']['diff']);
+    }
+
+    public function testToolsListExposesMcpSafeNamesAndToolsCallResolvesBothSafeAndCanonicalNames(): void
+    {
+        $booted = $this->bootFullServer(withPolicyEnforcer: true);
+        $server = $booted['server'];
+        $audits = $booted['audits'];
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        // 1. Every exposed tool name matches ^[a-zA-Z0-9_-]{1,64}$ and contains zero dots
+        $exposedNames = $this->listToolNames($server, $admin, 1);
+        self::assertNotEmpty($exposedNames);
+        foreach ($exposedNames as $toolName) {
+            self::assertMatchesRegularExpression('/^[a-zA-Z0-9_-]{1,64}$/', $toolName);
+            self::assertStringNotContainsString('.', $toolName);
+        }
+        foreach (['auth_whoami', 'config_set', 'entity_type_create', 'bundle_create', 'field_storage_create', 'field_instance_attach', 'entity_create'] as $expected) {
+            self::assertContains($expected, $exposedNames);
+        }
+
+        // 2. tools/call via MCP-safe names (including multi-underscore operations) executes canonically and audits canonically
+        $createType = $this->callTool($server, $admin, 2, 'entity_type_create', [
+            'id' => 'node',
+            'label' => 'Node',
+        ]);
+        self::assertFalse($createType['isError']);
+        self::assertSame('entity_type.create', $createType['payload']['operation']);
+
+        $createBundle = $this->callTool($server, $admin, 3, 'bundle_create', [
+            'entity_type' => 'node',
+            'id' => 'article',
+            'label' => 'Article',
+        ]);
+        self::assertFalse($createBundle['isError']);
+        self::assertSame('bundle.create', $createBundle['payload']['operation']);
+
+        $createStorage = $this->callTool($server, $admin, 4, 'field_storage_create', [
+            'entity_type' => 'node',
+            'name' => 'title',
+            'type' => 'string',
+        ]);
+        self::assertFalse($createStorage['isError']);
+        self::assertSame('field_storage.create', $createStorage['payload']['operation']);
+
+        $attachInstance = $this->callTool($server, $admin, 5, 'field_instance_attach', [
+            'entity_type' => 'node',
+            'bundle' => 'article',
+            'field_name' => 'title',
+            'label' => 'Title',
+            'required' => true,
+        ]);
+        self::assertFalse($attachInstance['isError']);
+        self::assertSame('field_instance.attach', $attachInstance['payload']['operation']);
+
+        $createEntity = $this->callTool($server, $admin, 6, 'entity_create', [
+            'entity_type' => 'node',
+            'bundle' => 'article',
+            'fields' => ['title' => 'Safe Tool Name'],
+        ]);
+        self::assertFalse($createEntity['isError']);
+        self::assertSame('entity.create', $createEntity['payload']['operation']);
+        $entityId = self::requireMap(self::requireMap($createEntity['payload']['data'])['entity'])['id'];
+        self::assertIsString($entityId);
+
+        $recentOps = array_map(static fn($record): string => $record->operation, $audits->recent(20, 'agent-admin'));
+        self::assertContains('entity_type.create', $recentOps);
+        self::assertContains('field_instance.attach', $recentOps);
+        self::assertContains('entity.create', $recentOps);
+
+        // 3. tools/call preserves backwards compatibility for canonical dotted names
+        $getByCanonical = $this->callTool($server, $admin, 7, 'entity.get', ['id' => $entityId]);
+        self::assertFalse($getByCanonical['isError']);
+        self::assertSame('entity.get', $getByCanonical['payload']['operation']);
+
+        // 4. Unknown MCP-safe tool name returns JSON-RPC -32602 (INVALID_PARAMS)
+        $unknownSafe = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 8,
+                'method' => 'tools/call',
+                'params' => ['name' => 'does_not_exist'],
+            ]),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $unknownSafe);
+        self::assertInstanceOf(JsonRpcError::class, $unknownSafe->error);
+        self::assertSame(JsonRpcError::INVALID_PARAMS, $unknownSafe->error->code);
+        self::assertSame(['operation' => 'does_not_exist'], $unknownSafe->error->data);
+    }
+
+    public function testToolsListAndCallRejectCollidingSanitizedToolNamesWithMcpException(): void
+    {
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        foreach ([['foo.bar_baz', 'foo_bar.baz'], ['foo.bar', 'foo_bar']] as [$firstOp, $secondOp]) {
+            $registry = new OperationRegistry([
+                $this->createStubOperation($firstOp, []),
+                $this->createStubOperation($secondOp, []),
+            ]);
+            $bus = new OperationBus(
+                registry: $registry,
+                policyEnforcer: new AllowAllPolicyEnforcer(),
+                schemaValidator: new JsonSchemaValidator(),
+                auditLogger: new InMemoryAuditLogger(),
+            );
+            $server = new McpServer($registry, $bus);
+
+            try {
+                $server->handle(
+                    JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+                    $actor,
+                );
+                self::fail(sprintf('Expected McpException for colliding operations %s and %s in tools/list.', $firstOp, $secondOp));
+            } catch (McpException $e) {
+                self::assertStringContainsString('collision', $e->getMessage());
+                self::assertStringContainsString($firstOp, $e->getMessage());
+                self::assertStringContainsString($secondOp, $e->getMessage());
+            }
+
+            try {
+                $server->handle(
+                    JsonRpcRequest::fromArray([
+                        'jsonrpc' => '2.0',
+                        'id' => 2,
+                        'method' => 'tools/call',
+                        'params' => ['name' => str_replace('.', '_', $firstOp)],
+                    ]),
+                    $actor,
+                );
+                self::fail(sprintf('Expected McpException for colliding operations %s and %s in tools/call.', $firstOp, $secondOp));
+            } catch (McpException $e) {
+                self::assertStringContainsString('collision', $e->getMessage());
+            }
+        }
+    }
+
+    public function testToolsListAndCallEnforce64CharacterToolNameLimit(): void
+    {
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        // Exact 64-character name (including dot -> underscore) is accepted in tools/list and tools/call
+        $exact64 = 'ns.' . str_repeat('a', 61);
+        self::assertSame(64, strlen($exact64));
+        $exact64Tool = 'ns_' . str_repeat('a', 61);
+
+        $validRegistry = new OperationRegistry([$this->createStubOperation($exact64, [])]);
+        $validBus = new OperationBus(
+            registry: $validRegistry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $validServer = new McpServer($validRegistry, $validBus);
+
+        self::assertSame([$exact64Tool], $this->listToolNames($validServer, $actor, 1));
+        $callExact = $this->callTool($validServer, $actor, 2, $exact64Tool, []);
+        self::assertFalse($callExact['isError']);
+        self::assertSame($exact64, $callExact['payload']['operation']);
+
+        // 65-character name throws McpException on both tools/list and tools/call
+        $tooLong65 = 'ns.' . str_repeat('a', 62);
+        self::assertSame(65, strlen($tooLong65));
+
+        $invalidRegistry = new OperationRegistry([$this->createStubOperation($tooLong65, [])]);
+        $invalidBus = new OperationBus(
+            registry: $invalidRegistry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $invalidServer = new McpServer($invalidRegistry, $invalidBus);
+
+        try {
+            $invalidServer->handle(
+                JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/list']),
+                $actor,
+            );
+            self::fail('Expected McpException for 65-character tool name in tools/list.');
+        } catch (McpException $e) {
+            self::assertStringContainsString('64', $e->getMessage());
+            self::assertStringContainsString($tooLong65, $e->getMessage());
+        }
+
+        try {
+            $invalidServer->handle(
+                JsonRpcRequest::fromArray([
+                    'jsonrpc' => '2.0',
+                    'id' => 4,
+                    'method' => 'tools/call',
+                    'params' => ['name' => 'ns_' . str_repeat('a', 62)],
+                ]),
+                $actor,
+            );
+            self::fail('Expected McpException for 65-character tool name in tools/call.');
+        } catch (McpException $e) {
+            self::assertStringContainsString('64', $e->getMessage());
+        }
     }
 
     /**

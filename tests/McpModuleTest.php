@@ -224,7 +224,7 @@ final class McpModuleTest extends TestCase
         self::assertIsArray($badJsonBody['error']);
         self::assertSame(-32700, $badJsonBody['error']['code']);
 
-        // 5. Authenticated authorized tools/call (config.set) succeeds and writes state
+        // 5. Authenticated authorized tools/call (MCP-safe config_set) succeeds and writes state
         $setRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
@@ -233,7 +233,7 @@ final class McpModuleTest extends TestCase
                 'id' => 2,
                 'method' => 'tools/call',
                 'params' => [
-                    'name' => 'config.set',
+                    'name' => 'config_set',
                     'arguments' => [
                         'name' => 'site.settings',
                         'data' => ['title' => 'PhrameCMS MCP'],
@@ -493,10 +493,10 @@ final class McpModuleTest extends TestCase
         $draftTools = $draftToolsResponse->result['tools'];
         $draftToolNames = array_map(static fn(array $tool): string => $tool['name'], $draftTools);
 
-        foreach (['entity.schema', 'entity.create', 'entity.get', 'entity.list', 'entity.revisions', 'entity.references', 'auth.whoami'] as $expectedTool) {
+        foreach (['entity_schema', 'entity_create', 'entity_get', 'entity_list', 'entity_revisions', 'entity_references', 'auth_whoami'] as $expectedTool) {
             self::assertContains($expectedTool, $draftToolNames);
         }
-        foreach (['entity.update', 'entity.delete', 'entity.transition', 'role.create', 'agent_token.create', 'user.create', 'config.import', 'bundle.create', 'audit.list'] as $hiddenTool) {
+        foreach (['entity_update', 'entity_delete', 'entity_transition', 'role_create', 'agent_token_create', 'user_create', 'config_import', 'bundle_create', 'audit_list'] as $hiddenTool) {
             self::assertNotContains($hiddenTool, $draftToolNames);
         }
 
@@ -556,7 +556,7 @@ final class McpModuleTest extends TestCase
         $adminTools = $adminToolsResponse->result['tools'];
         $adminToolNames = array_map(static fn(array $tool): string => $tool['name'], $adminTools);
 
-        foreach (['entity.schema', 'entity.create', 'role.create', 'agent_token.create', 'user.create', 'config.set', 'bundle.create', 'audit.list'] as $expectedAdminTool) {
+        foreach (['entity_schema', 'entity_create', 'role_create', 'agent_token_create', 'user_create', 'config_set', 'bundle_create', 'audit_list'] as $expectedAdminTool) {
             self::assertContains($expectedAdminTool, $adminToolNames);
         }
 
@@ -615,7 +615,7 @@ final class McpModuleTest extends TestCase
         /** @var list<array{name: string}> $tools */
         $tools = $toolsResp->result['tools'];
         self::assertSame(
-            ['entity.schema', 'config.list', 'audit.list', 'role.create'],
+            ['entity_schema', 'config_list', 'audit_list', 'role_create'],
             array_map(static fn(array $tool): string => $tool['name'], $tools),
         );
 

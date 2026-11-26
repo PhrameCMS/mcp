@@ -101,7 +101,8 @@ final class StdioTransportTest extends TestCase
             '[1, 2, 3]',
             '{"jsonrpc":"1.0","id":"bad-ver","method":"ping"}',
             '{"jsonrpc":"1.0","id":true,"method":"ping"}',
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"note.create","arguments":{"title":"Hello MCP"}}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"note_create","arguments":{"title":"Hello MCP"}}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"note.create","arguments":{"title":"Hello Canonical"}}}',
         ];
 
         fwrite($input, implode("\n", $lines) . "\n");
@@ -124,7 +125,7 @@ final class StdioTransportTest extends TestCase
         fclose($error);
 
         $outputLines = explode("\n", rtrim($rawOutput, "\n"));
-        self::assertCount(8, $outputLines);
+        self::assertCount(9, $outputLines);
 
         $decoded = array_map(
             static function (string $line): array {
@@ -147,7 +148,7 @@ final class StdioTransportTest extends TestCase
         self::assertIsArray($decoded[1]['result']['tools']);
         self::assertCount(1, $decoded[1]['result']['tools']);
         self::assertIsArray($decoded[1]['result']['tools'][0]);
-        self::assertSame('note.create', $decoded[1]['result']['tools'][0]['name']);
+        self::assertSame('note_create', $decoded[1]['result']['tools'][0]['name']);
 
         // 3. malformed JSON -> -32700 with id null
         self::assertNull($decoded[2]['id']);
@@ -175,7 +176,7 @@ final class StdioTransportTest extends TestCase
         self::assertIsArray($decoded[6]['error']);
         self::assertSame(JsonRpcError::INVALID_REQUEST, $decoded[6]['error']['code']);
 
-        // 8. tools/call
+        // 8. tools/call via MCP-safe name
         self::assertSame(3, $decoded[7]['id']);
         self::assertIsArray($decoded[7]['result']);
         self::assertFalse($decoded[7]['result']['isError']);
@@ -187,7 +188,20 @@ final class StdioTransportTest extends TestCase
         self::assertIsArray($toolPayload);
         self::assertSame('note.create', $toolPayload['operation']);
         self::assertSame(['title' => 'Hello MCP', 'actor' => 'agent-stdio'], $toolPayload['data']);
-        self::assertSame(['Hello MCP'], $operation->createdTitles);
+
+        // 9. tools/call via canonical dotted alias
+        self::assertSame(4, $decoded[8]['id']);
+        self::assertIsArray($decoded[8]['result']);
+        self::assertFalse($decoded[8]['result']['isError']);
+        self::assertIsArray($decoded[8]['result']['content']);
+        self::assertIsArray($decoded[8]['result']['content'][0]);
+        $canonicalText = $decoded[8]['result']['content'][0]['text'];
+        self::assertIsString($canonicalText);
+        $canonicalPayload = json_decode($canonicalText, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($canonicalPayload);
+        self::assertSame('note.create', $canonicalPayload['operation']);
+        self::assertSame(['title' => 'Hello Canonical', 'actor' => 'agent-stdio'], $canonicalPayload['data']);
+        self::assertSame(['Hello MCP', 'Hello Canonical'], $operation->createdTitles);
 
         // Diagnostics went solely to error stream
         self::assertStringContainsString('[phramecms-mcp] JSON parse error:', $rawError);
@@ -418,6 +432,7 @@ final class StdioTransportTest extends TestCase
         fclose($output);
         fclose($error);
 
+        self::assertStringContainsString('"name":"auth_whoami"', $rawOutput);
         self::assertStringContainsString('"properties":{}', $rawOutput);
         self::assertStringNotContainsString('"properties":[]', $rawOutput);
     }

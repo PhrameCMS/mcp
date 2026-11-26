@@ -64,7 +64,37 @@ final class HttpMcpHandlerTest extends TestCase
         self::assertIsString($text);
         $payload = json_decode($text, true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($payload);
+        self::assertSame('echo.op', $payload['operation']);
         self::assertSame(['echo' => 'hello http', 'actor' => 'agent-http'], $payload['data']);
+
+        // Also accepts the MCP-safe tool name and dispatches the canonical operation
+        $safeRequest = $factory
+            ->createServerRequest('POST', '/mcp')
+            ->withAttribute(HttpMcpHandler::ACTOR_ATTRIBUTE, $actor)
+            ->withBody($factory->createStream(json_encode([
+                'jsonrpc' => '2.0',
+                'id' => 11,
+                'method' => 'tools/call',
+                'params' => [
+                    'name' => 'echo_op',
+                    'arguments' => ['message' => 'hello safe http'],
+                ],
+            ], JSON_THROW_ON_ERROR)));
+
+        $safeResponse = $handler->handle($safeRequest);
+        self::assertSame(200, $safeResponse->getStatusCode());
+        $safeBody = json_decode((string) $safeResponse->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($safeBody);
+        self::assertIsArray($safeBody['result']);
+        self::assertFalse($safeBody['result']['isError']);
+        self::assertIsArray($safeBody['result']['content']);
+        self::assertIsArray($safeBody['result']['content'][0]);
+        $safeText = $safeBody['result']['content'][0]['text'];
+        self::assertIsString($safeText);
+        $safePayload = json_decode($safeText, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($safePayload);
+        self::assertSame('echo.op', $safePayload['operation']);
+        self::assertSame(['echo' => 'hello safe http', 'actor' => 'agent-http'], $safePayload['data']);
     }
 
     public function testNotificationReturns202WithEmptyBody(): void
@@ -304,6 +334,7 @@ final class HttpMcpHandlerTest extends TestCase
         $rawBody = (string) $response->getBody();
 
         self::assertSame(200, $response->getStatusCode());
+        self::assertStringContainsString('"name":"auth_whoami"', $rawBody);
         self::assertStringContainsString('"properties":{}', $rawBody);
         self::assertStringNotContainsString('"properties":[]', $rawBody);
     }
