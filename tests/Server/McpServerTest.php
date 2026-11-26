@@ -1648,6 +1648,207 @@ final class McpServerTest extends TestCase
         self::assertInstanceOf(stdClass::class, $props->union->allOf[0]->properties);
     }
 
+    public function testToolsCallDeduplicatesDiffOnDryRunAndOmitsRedundantDiffOnLiveExecution(): void
+    {
+        $booted = $this->bootFullServer();
+        $server = $booted['server'];
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        // 1. dry_run: true keeps top-level diff and strips duplicate data.diff
+        $dryType = $this->callTool($server, $admin, 1, 'entity_type.create', [
+            'id' => 'article',
+            'label' => 'Article',
+            'dry_run' => true,
+        ]);
+        self::assertFalse($dryType['isError']);
+        self::assertTrue($dryType['payload']['dry_run']);
+        self::assertArrayHasKey('diff', $dryType['payload']);
+        $dryTypeData = self::requireMap($dryType['payload']['data']);
+        self::assertArrayHasKey('entity_type', $dryTypeData);
+        self::assertArrayNotHasKey('diff', $dryTypeData);
+        $dryDiff = self::requireMap($dryType['payload']['diff']);
+        self::assertNull($dryDiff['before']);
+        self::assertSame($dryTypeData['entity_type'], $dryDiff['after']);
+
+        // 2. dry_run: false omits both duplicate data.diff and top-level diff while preserving target/hashes/record
+        $liveType = $this->callTool($server, $admin, 2, 'entity_type.create', [
+            'id' => 'article',
+            'label' => 'Article',
+        ]);
+        self::assertFalse($liveType['isError']);
+        self::assertFalse($liveType['payload']['dry_run']);
+        self::assertArrayNotHasKey('diff', $liveType['payload']);
+        self::assertArrayHasKey('target', $liveType['payload']);
+        self::assertArrayHasKey('after_hash', $liveType['payload']);
+        $liveTypeData = self::requireMap($liveType['payload']['data']);
+        self::assertArrayHasKey('entity_type', $liveTypeData);
+        self::assertArrayNotHasKey('diff', $liveTypeData);
+
+        // Verify entity.create also returns entity once (no data.diff or top-level diff) on live execution
+        self::assertFalse($this->callTool($server, $admin, 3, 'bundle.create', [
+            'entity_type' => 'article',
+            'id' => 'post',
+            'label' => 'Post',
+        ])['isError']);
+        $liveEntity = $this->callTool($server, $admin, 4, 'entity.create', [
+            'entity_type' => 'article',
+            'bundle' => 'post',
+            'fields' => [],
+        ]);
+        self::assertFalse($liveEntity['isError']);
+        self::assertArrayNotHasKey('diff', $liveEntity['payload']);
+        $liveEntityData = self::requireMap($liveEntity['payload']['data']);
+        self::assertArrayHasKey('entity', $liveEntityData);
+        self::assertArrayNotHasKey('diff', $liveEntityData);
+
+        // 3. Built-in read-only diff operation (config.diff) preserves data.diff once without duplicate top-level diff
+        $configDiff = $this->callTool($server, $admin, 5, 'config.diff', [
+            'configs' => [
+                'system.site' => ['name' => 'Diff Preview'],
+            ],
+        ]);
+        self::assertFalse($configDiff['isError']);
+        self::assertFalse($configDiff['payload']['dry_run']);
+        self::assertArrayNotHasKey('diff', $configDiff['payload']);
+        $configDiffData = self::requireMap($configDiff['payload']['data']);
+        self::assertFalse($configDiffData['empty']);
+        self::assertArrayHasKey('diff', $configDiffData);
+        self::assertNotEmpty(self::requireMap($configDiffData['diff']));
+
+        // 4. Custom operations verify remaining edge cases:
+        //    - data.diff preserved when $result->diff is null
+        //    - data.diff preserved when it differs from $result->diff
+        //    - top-level diff omitted when dry_run: true but $result->diff is null
+        //    - read-only op with only $result->diff preserves top-level diff when dry_run: false
+        //    - read-only op with duplicate data.diff + $result->diff deduplicates into top-level diff when dry_run: true
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'custom.domain_diff',
+                        description: 'Returns a domain diff payload without OperationResult::$diff.',
+                        inputSchema: ['type' => 'object', 'properties' => []],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(
+                        data: ['diff' => ['added' => ['a']]],
+                        dryRun: $context->dryRun,
+                        diff: null,
+                    );
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'custom.distinct_diff',
+                        description: 'Returns a data.diff distinct from OperationResult::$diff.',
+                        inputSchema: ['type' => 'object', 'properties' => []],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(
+                        data: ['diff' => ['summary' => 'distinct']],
+                        dryRun: $context->dryRun,
+                        diff: ['before' => null, 'after' => ['id' => 1]],
+                    );
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'custom.readonly_diff_only',
+                        description: 'Read-only operation exposing diff only via OperationResult::$diff.',
+                        inputSchema: ['type' => 'object', 'properties' => []],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(
+                        data: ['empty' => false],
+                        dryRun: false,
+                        diff: ['before' => ['a' => 1], 'after' => ['a' => 2]],
+                    );
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'custom.readonly_dup_dry',
+                        description: 'Read-only dry-run operation with duplicate data.diff and OperationResult::$diff.',
+                        inputSchema: ['type' => 'object', 'properties' => []],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    $diff = ['before' => null, 'after' => ['ok' => true]];
+
+                    return new OperationResult(
+                        data: ['diff' => $diff],
+                        dryRun: $context->dryRun,
+                        diff: $diff,
+                    );
+                }
+            },
+        ]);
+
+        $customBus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $customServer = new McpServer(operationRegistry: $registry, operationBus: $customBus);
+
+        $domainDiffDry = $this->callTool($customServer, $admin, 10, 'custom.domain_diff', ['dry_run' => true]);
+        self::assertFalse($domainDiffDry['isError']);
+        self::assertTrue($domainDiffDry['payload']['dry_run']);
+        self::assertArrayNotHasKey('diff', $domainDiffDry['payload']);
+        self::assertSame(['added' => ['a']], self::requireMap($domainDiffDry['payload']['data'])['diff']);
+
+        $distinctDry = $this->callTool($customServer, $admin, 11, 'custom.distinct_diff', ['dry_run' => true]);
+        self::assertFalse($distinctDry['isError']);
+        self::assertSame(['summary' => 'distinct'], self::requireMap($distinctDry['payload']['data'])['diff']);
+        self::assertSame(['before' => null, 'after' => ['id' => 1]], $distinctDry['payload']['diff']);
+
+        $distinctLive = $this->callTool($customServer, $admin, 12, 'custom.distinct_diff', ['dry_run' => false]);
+        self::assertFalse($distinctLive['isError']);
+        self::assertSame(['summary' => 'distinct'], self::requireMap($distinctLive['payload']['data'])['diff']);
+        self::assertArrayNotHasKey('diff', $distinctLive['payload']);
+
+        $readonlyDiffOnly = $this->callTool($customServer, $admin, 13, 'custom.readonly_diff_only', []);
+        self::assertFalse($readonlyDiffOnly['isError']);
+        self::assertSame(['empty' => false], self::requireMap($readonlyDiffOnly['payload']['data']));
+        self::assertSame(['before' => ['a' => 1], 'after' => ['a' => 2]], $readonlyDiffOnly['payload']['diff']);
+
+        $readonlyDupDry = $this->callTool($customServer, $admin, 14, 'custom.readonly_dup_dry', ['dry_run' => true]);
+        self::assertFalse($readonlyDupDry['isError']);
+        self::assertArrayNotHasKey('diff', self::requireMap($readonlyDupDry['payload']['data']));
+        self::assertSame(['before' => null, 'after' => ['ok' => true]], $readonlyDupDry['payload']['diff']);
+    }
+
     /**
      * @return list<string>
      */

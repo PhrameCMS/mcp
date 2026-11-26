@@ -344,13 +344,23 @@ final readonly class McpServer implements McpServerInterface
                 context: $context,
             ));
 
+            $isMutating = $this->operationRegistry->get($name)->metadata()->mutatesState;
+            $data = $result->data;
+            $hasDuplicateDataDiff = $result->diff !== null
+                && array_key_exists('diff', $data)
+                && $data['diff'] === $result->diff;
+
+            if ($hasDuplicateDataDiff && ($result->dryRun || $isMutating)) {
+                unset($data['diff']);
+            }
+
             $payload = [
                 'operation' => $name,
                 'dry_run' => $result->dryRun,
-                'data' => $result->data,
+                'data' => $data,
             ];
 
-            if ($result->diff !== null) {
+            if ($result->diff !== null && ($result->dryRun || (!$isMutating && !$hasDuplicateDataDiff))) {
                 $payload['diff'] = $result->diff;
             }
 
