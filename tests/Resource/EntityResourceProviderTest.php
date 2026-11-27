@@ -64,6 +64,60 @@ final class EntityResourceProviderTest extends TestCase
         self::assertFalse($provider->supports('phrame://content/Node/article/1'));
         self::assertFalse($provider->supports('phrame://content/node/Article/1'));
         self::assertFalse($provider->supports('phrame://content/1node/article/1'));
+        self::assertFalse($provider->supports("phrame://content/node/article/abc123\n"));
+        self::assertFalse($provider->supports("phrame://content/node/article/abc123\r\n"));
+        self::assertFalse($provider->supports("phrame://content/node/article/abc123\r"));
+        self::assertFalse($provider->supports("phrame://content/node/article/abc\n123"));
+        self::assertFalse($provider->supports("phrame://content/node/article/abc\r123"));
+        self::assertFalse($provider->supports('prefixphrame://content/node/article/abc123'));
+        self::assertFalse($provider->supports("\nphrame://content/node/article/abc123"));
+        self::assertFalse($provider->supports("phrame://schema/entities\n"));
+    }
+
+    public function testRejectsNewlinesInContentUriWithoutCallingEntityGet(): void
+    {
+        $entityGetCalls = 0;
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'entity.get',
+                [
+                    'type' => 'object',
+                    'required' => ['id'],
+                    'properties' => ['id' => ['type' => 'string']],
+                    'additionalProperties' => false,
+                ],
+                static function () use (&$entityGetCalls): OperationResult {
+                    $entityGetCalls++;
+
+                    return new OperationResult(data: []);
+                },
+            ),
+        ]);
+
+        $provider = new EntityResourceProvider($registry, $this->createBus($registry));
+        $actor = $this->createActor();
+
+        foreach ([
+            "phrame://content/node/article/abc123\n",
+            "phrame://content/node/article/abc123\r\n",
+            "phrame://content/node/article/abc123\r",
+            "phrame://content/node/article/abc\n123",
+            "phrame://content/node/article/abc\r123",
+            'prefixphrame://content/node/article/abc123',
+            "\nphrame://content/node/article/abc123",
+            "phrame://schema/entities\n",
+        ] as $invalidUri) {
+            self::assertFalse($provider->supports($invalidUri));
+
+            try {
+                $provider->read($invalidUri, $actor);
+                self::fail(sprintf('Expected ResourceNotFoundException for URI %s.', json_encode($invalidUri)));
+            } catch (ResourceNotFoundException $e) {
+                self::assertSame($invalidUri, $e->uri());
+            }
+        }
+
+        self::assertSame(0, $entityGetCalls);
     }
 
     public function testReadSchemaAndContentAndMismatchThrowsResourceNotFound(): void

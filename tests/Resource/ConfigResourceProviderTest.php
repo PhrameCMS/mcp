@@ -61,6 +61,52 @@ final class ConfigResourceProviderTest extends TestCase
         self::assertFalse($provider->supports('phrame://config/single'));
         self::assertFalse($provider->supports('phrame://config/System.Site'));
         self::assertFalse($provider->supports('phrame://config/system.site/extra'));
+        self::assertFalse($provider->supports("phrame://config/system.site\n"));
+        self::assertFalse($provider->supports("phrame://config/system.site\r\n"));
+        self::assertFalse($provider->supports("phrame://config/\nsystem.site"));
+        self::assertFalse($provider->supports("phrame://schema/config\n"));
+    }
+
+    public function testRejectsNewlinesInConfigUriWithoutCallingConfigGet(): void
+    {
+        $configGetCalls = 0;
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'config.get',
+                [
+                    'type' => 'object',
+                    'required' => ['name'],
+                    'properties' => ['name' => ['type' => 'string']],
+                    'additionalProperties' => false,
+                ],
+                static function () use (&$configGetCalls): OperationResult {
+                    $configGetCalls++;
+
+                    return new OperationResult(data: ['exists' => false]);
+                },
+            ),
+        ]);
+
+        $provider = new ConfigResourceProvider($registry, $this->createBus($registry));
+        $actor = $this->createActor();
+
+        foreach ([
+            "phrame://config/system.site\n",
+            "phrame://config/system.site\r\n",
+            "phrame://config/\nsystem.site",
+            "phrame://schema/config\n",
+        ] as $invalidUri) {
+            self::assertFalse($provider->supports($invalidUri));
+
+            try {
+                $provider->read($invalidUri, $actor);
+                self::fail(sprintf('Expected ResourceNotFoundException for URI %s.', json_encode($invalidUri)));
+            } catch (ResourceNotFoundException $e) {
+                self::assertSame($invalidUri, $e->uri());
+            }
+        }
+
+        self::assertSame(0, $configGetCalls);
     }
 
     public function testReadSchemaWithAndWithoutSchemaProvidersAndConfigGet(): void

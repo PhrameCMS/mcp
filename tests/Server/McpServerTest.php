@@ -603,6 +603,48 @@ final class McpServerTest extends TestCase
         }
     }
 
+    public function testResourcesReadRejectsNewlineUrisWithoutInternalError(): void
+    {
+        $booted = $this->bootFullServer();
+        $server = $booted['server'];
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        // Seed system.site so phrame://config/system.site exists in storage.
+        self::assertFalse($this->callTool($server, $admin, 1, 'config.set', [
+            'name' => 'system.site',
+            'data' => ['name' => 'PhrameCMS MCP'],
+        ])['isError']);
+
+        $validConfig = $this->readResource($server, $admin, 2, 'phrame://config/system.site');
+        self::assertTrue($validConfig['exists']);
+
+        foreach ([
+            "phrame://config/system.site\n",
+            "phrame://config/system.site\r\n",
+            "phrame://config/\nsystem.site",
+            "phrame://content/node/article/abc123\n",
+            "phrame://content/node/article/abc123\r\n",
+            "phrame://content/node/article/abc\n123",
+            "phrame://content/node/article/abc\r123",
+        ] as $index => $malformedUri) {
+            $resp = $server->handle(
+                JsonRpcRequest::fromArray([
+                    'jsonrpc' => '2.0',
+                    'id' => 'nl-' . $index,
+                    'method' => 'resources/read',
+                    'params' => ['uri' => $malformedUri],
+                ]),
+                $admin,
+            );
+            self::assertInstanceOf(JsonRpcResponse::class, $resp);
+            self::assertTrue($resp->isError());
+            self::assertInstanceOf(JsonRpcError::class, $resp->error);
+            self::assertNotSame(JsonRpcError::INTERNAL_ERROR, $resp->error->code);
+            self::assertSame(JsonRpcError::INVALID_PARAMS, $resp->error->code);
+            self::assertSame(['uri' => $malformedUri], $resp->error->data);
+        }
+    }
+
     public function testUnexpectedThrowableAndProviderErrorsAndGeneratorProviders(): void
     {
         $registry = new OperationRegistry([

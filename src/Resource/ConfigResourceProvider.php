@@ -135,7 +135,7 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
         }
 
         $name = substr($uri, strlen(self::CONFIG_URI_PREFIX));
-        if (preg_match('/^[a-z0-9_]+(\.[a-z0-9_]+)+$/', $name) !== 1) {
+        if (preg_match('/\A[a-z0-9_]+(\.[a-z0-9_]+)+\z/', $name) !== 1) {
             return null;
         }
 

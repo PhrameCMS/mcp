@@ -123,7 +123,7 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
      */
     private function parseContentUri(string $uri): ?array
     {
-        if (preg_match('#^phrame://content/([a-z][a-z0-9_]*)/([a-z][a-z0-9_]*)/([^/]+)$#', $uri, $matches) !== 1) {
+        if (preg_match('#\Aphrame://content/([a-z][a-z0-9_]*)/([a-z][a-z0-9_]*)/([^/\r\n]+)\z#', $uri, $matches) !== 1) {
             return null;
         }
 
