@@ -131,7 +131,9 @@ final readonly class McpServer implements McpServerInterface
 
     private function handleToolsList(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
     {
-        $this->buildToolNameMap();
+        $toolToOperation = $this->buildToolNameMap();
+        $canonicalToTool = self::buildCanonicalToToolMap($toolToOperation);
+        $rewritePattern = self::buildOperationRewritePattern($canonicalToTool);
         $tools = [];
 
         foreach ($this->operationRegistry->all() as $operation) {
@@ -153,7 +155,12 @@ final readonly class McpServer implements McpServerInterface
                 }
             }
 
-            $tools[] = $this->buildToolDefinition($metadata, self::toToolName($metadata->name))->toArray();
+            $tools[] = $this->buildToolDefinition(
+                $metadata,
+                self::toToolName($metadata->name),
+                $rewritePattern,
+                $canonicalToTool,
+            )->toArray();
         }
 
         return JsonRpcResponse::success($request->id, [
@@ -161,8 +168,15 @@ final readonly class McpServer implements McpServerInterface
         ]);
     }
 
-    private function buildToolDefinition(OperationMetadata $metadata, string $toolName): ToolDefinition
-    {
+    /**
+     * @param array<string, string> $canonicalToTool
+     */
+    private function buildToolDefinition(
+        OperationMetadata $metadata,
+        string $toolName,
+        ?string $rewritePattern,
+        array $canonicalToTool,
+    ): ToolDefinition {
         $inputSchema = $metadata->inputSchema;
 
         if ($inputSchema === []) {
@@ -197,11 +211,11 @@ final readonly class McpServer implements McpServerInterface
             $inputSchema['properties'] = $properties;
         }
 
-        $inputSchema = self::normalizeJsonSchema($inputSchema);
+        $inputSchema = self::normalizeJsonSchema($inputSchema, $rewritePattern, $canonicalToTool);
 
         return new ToolDefinition(
             name: $toolName,
-            description: $metadata->description,
+            description: self::rewriteOperationNames($metadata->description, $rewritePattern, $canonicalToTool),
             inputSchema: $inputSchema,
             annotations: [
                 'readOnlyHint' => !$metadata->mutatesState,
@@ -262,42 +276,139 @@ final readonly class McpServer implements McpServerInterface
     }
 
     /**
-     * Recursively normalizes empty JSON Schema object-map keywords (e.g. `properties: []`)
-     * to `stdClass` so `json_encode()` emits `{}` instead of `[]` in `tools/list` responses.
+     * Builds a canonical operation name -> MCP tool name map for operations
+     * whose canonical name differs from their exposed MCP tool name, sorted
+     * longest-first so longer operation names match before shorter prefixes.
      *
-     * @param array<string, mixed> $schema
+     * @param array<string, string> $toolToOperation
+     *
+     * @return array<string, string>
+     */
+    private static function buildCanonicalToToolMap(array $toolToOperation): array
+    {
+        $canonicalToTool = [];
+
+        foreach ($toolToOperation as $toolName => $operationName) {
+            if ($operationName !== $toolName) {
+                $canonicalToTool[$operationName] = $toolName;
+            }
+        }
+
+        uksort(
+            $canonicalToTool,
+            static fn(string $left, string $right): int => strlen($right) <=> strlen($left),
+        );
+
+        return $canonicalToTool;
+    }
+
+    /**
+     * @param array<string, string> $canonicalToTool
+     */
+    private static function buildOperationRewritePattern(array $canonicalToTool): ?string
+    {
+        if ($canonicalToTool === []) {
+            return null;
+        }
+
+        $escapedNames = array_map(
+            static fn(string $name): string => preg_quote($name, '/'),
+            array_keys($canonicalToTool),
+        );
+
+        return '/(?<![A-Za-z0-9_.*\/-])(?:' . implode('|', $escapedNames) . ')(?![A-Za-z0-9_*\/-])(?!\.(?=\S))/';
+    }
+
+    /**
+     * @param array<string, string> $canonicalToTool
+     */
+    private static function rewriteOperationNames(
+        string $text,
+        ?string $pattern,
+        array $canonicalToTool,
+    ): string {
+        if ($pattern === null) {
+            return $text;
+        }
+
+        $rewritten = preg_replace_callback(
+            $pattern,
+            static fn(array $matches): string => $canonicalToTool[$matches[0]],
+            $text,
+        );
+
+        return $rewritten ?? $text;
+    }
+
+    /**
+     * Recursively normalizes empty JSON Schema object-map keywords (e.g. `properties: []`)
+     * to `stdClass` so `json_encode()` emits `{}` instead of `[]` in `tools/list` responses,
+     * and rewrites registered canonical operation names inside `description` strings.
+     *
+     * @param array<string, mixed>  $schema
+     * @param array<string, string> $canonicalToTool
      *
      * @return array<string, mixed>
      */
-    private static function normalizeJsonSchema(array $schema): array
-    {
+    private static function normalizeJsonSchema(
+        array $schema,
+        ?string $rewritePattern,
+        array $canonicalToTool,
+    ): array {
         $normalized = [];
 
         foreach ($schema as $key => $value) {
+            if ($key === 'description' && is_string($value)) {
+                $normalized[$key] = self::rewriteOperationNames($value, $rewritePattern, $canonicalToTool);
+
+                continue;
+            }
+
             if (in_array($key, self::SCHEMA_OBJECT_MAP_KEYWORDS, true) && is_array($value)) {
                 $normalized[$key] = $value === []
                     ? new stdClass()
-                    : array_map(self::normalizeSubSchema(...), $value);
+                    : array_map(
+                        static fn(mixed $subSchema): mixed => self::normalizeSubSchema(
+                            $subSchema,
+                            $rewritePattern,
+                            $canonicalToTool,
+                        ),
+                        $value,
+                    );
 
                 continue;
             }
 
             if (in_array($key, self::SCHEMA_LIST_KEYWORDS, true) && is_array($value)) {
-                $normalized[$key] = array_map(self::normalizeSubSchema(...), $value);
+                $normalized[$key] = array_map(
+                    static fn(mixed $subSchema): mixed => self::normalizeSubSchema(
+                        $subSchema,
+                        $rewritePattern,
+                        $canonicalToTool,
+                    ),
+                    $value,
+                );
 
                 continue;
             }
 
             if ($key === 'items' && is_array($value)) {
                 $normalized[$key] = array_is_list($value)
-                    ? array_map(self::normalizeSubSchema(...), $value)
-                    : self::normalizeSubSchema($value);
+                    ? array_map(
+                        static fn(mixed $subSchema): mixed => self::normalizeSubSchema(
+                            $subSchema,
+                            $rewritePattern,
+                            $canonicalToTool,
+                        ),
+                        $value,
+                    )
+                    : self::normalizeSubSchema($value, $rewritePattern, $canonicalToTool);
 
                 continue;
             }
 
             if ($key === 'additionalProperties' && is_array($value)) {
-                $normalized[$key] = self::normalizeSubSchema($value);
+                $normalized[$key] = self::normalizeSubSchema($value, $rewritePattern, $canonicalToTool);
 
                 continue;
             }
@@ -308,14 +419,20 @@ final readonly class McpServer implements McpServerInterface
         return $normalized;
     }
 
-    private static function normalizeSubSchema(mixed $value): mixed
-    {
+    /**
+     * @param array<string, string> $canonicalToTool
+     */
+    private static function normalizeSubSchema(
+        mixed $value,
+        ?string $rewritePattern,
+        array $canonicalToTool,
+    ): mixed {
         if (!is_array($value) || array_is_list($value)) {
             return $value;
         }
 
         /** @var array<string, mixed> $value */
-        return self::normalizeJsonSchema($value);
+        return self::normalizeJsonSchema($value, $rewritePattern, $canonicalToTool);
     }
 
     private function handleToolsCall(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse

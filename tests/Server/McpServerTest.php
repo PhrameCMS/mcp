@@ -2093,6 +2093,765 @@ final class McpServerTest extends TestCase
         }
     }
 
+    public function testToolsListRewritesRegisteredOperationNamesInToolDescriptionsAndRecursiveInputSchema(): void
+    {
+        $schemaOp = $this->createStubOperation('entity.schema', []);
+        $attachOp = $this->createStubOperation('field_instance.attach', []);
+        $createOp = $this->createStubOperation('entity.create', []);
+        $healthOp = $this->createStubOperation('health_check', []);
+        $entityTypeCreateOp = new class implements OperationInterface {
+            public function metadata(): OperationMetadata
+            {
+                return new OperationMetadata(
+                    name: 'entity_type.create',
+                    description: "Inspect existing entity types via `entity.schema`, attach via `field_instance.attach`, or call entity.schema. Then call entity.create.\nAlso check entity.schema again.",
+                    inputSchema: [
+                        'type' => 'object',
+                        'description' => 'Root schema referencing entity.schema and field_instance.attach.',
+                        'properties' => [
+                            'description' => [
+                                'type' => 'string',
+                                'description' => 'Property literally named description citing entity.schema.',
+                                'default' => 'entity.schema',
+                            ],
+                            'mode' => [
+                                'type' => 'string',
+                                'description' => 'Mode for entity.create (see entity.schema).',
+                                'enum' => ['entity.schema', 'field_instance.attach'],
+                                'pattern' => '^entity\.schema$',
+                            ],
+                            'nested' => [
+                                'type' => 'object',
+                                'description' => 'Nested object citing entity.schema.',
+                                'properties' => [
+                                    'target' => [
+                                        'type' => 'string',
+                                        'description' => 'Deep target via field_instance.attach.',
+                                    ],
+                                ],
+                            ],
+                            'single_items' => [
+                                'type' => 'array',
+                                'items' => [
+                                    'type' => 'object',
+                                    'description' => 'Single items object citing entity.schema.',
+                                    'properties' => [
+                                        'op' => [
+                                            'type' => 'string',
+                                            'description' => 'Item op field_instance.attach.',
+                                        ],
+                                    ],
+                                ],
+                            ],
+                            'tuple_items' => [
+                                'type' => 'array',
+                                'items' => [
+                                    false,
+                                    [
+                                        'type' => 'object',
+                                        'description' => 'Tuple item citing entity.schema.',
+                                        'properties' => [
+                                            'nested' => [
+                                                'type' => 'string',
+                                                'description' => 'Tuple prop field_instance.attach.',
+                                            ],
+                                        ],
+                                    ],
+                                ],
+                                'prefixItems' => [
+                                    true,
+                                    [
+                                        'type' => 'string',
+                                        'description' => 'Prefix item citing entity.create.',
+                                    ],
+                                ],
+                            ],
+                            'combinators' => [
+                                'anyOf' => [
+                                    true,
+                                    [
+                                        'type' => 'string',
+                                        'description' => 'anyOf citing entity.schema.',
+                                    ],
+                                ],
+                                'oneOf' => [
+                                    [
+                                        'type' => 'string',
+                                        'description' => 'oneOf citing field_instance.attach.',
+                                    ],
+                                ],
+                                'allOf' => [
+                                    false,
+                                    [
+                                        'type' => 'string',
+                                        'description' => 'allOf citing entity.create.',
+                                    ],
+                                ],
+                            ],
+                            'extra_map' => [
+                                'type' => 'object',
+                                'additionalProperties' => [
+                                    'type' => 'string',
+                                    'description' => 'Additional prop citing entity.schema.',
+                                ],
+                            ],
+                            'closed_map' => [
+                                'type' => 'object',
+                                'additionalProperties' => false,
+                                'properties' => [],
+                                '$defs' => [],
+                                'definitions' => [],
+                                'patternProperties' => [],
+                                'dependentSchemas' => [],
+                            ],
+                        ],
+                        'patternProperties' => [
+                            '^x-' => [
+                                'type' => 'string',
+                                'description' => 'Pattern prop citing entity.schema.',
+                            ],
+                        ],
+                        '$defs' => [
+                            'ref_op' => [
+                                'type' => 'object',
+                                'description' => 'Def citing field_instance.attach.',
+                                'properties' => [
+                                    'inner' => [
+                                        'type' => 'string',
+                                        'description' => 'Def inner citing entity.schema.',
+                                    ],
+                                ],
+                            ],
+                        ],
+                        'definitions' => [
+                            'legacy_op' => [
+                                'type' => 'string',
+                                'description' => 'Legacy def citing entity.create.',
+                            ],
+                        ],
+                        'dependentSchemas' => [
+                            'mode' => [
+                                'type' => 'object',
+                                'description' => 'Dependent schema citing entity.schema.',
+                            ],
+                        ],
+                    ],
+                    outputSchema: ['type' => 'object'],
+                    mutatesState: true,
+                    supportsDryRun: true,
+                );
+            }
+
+            public function execute(array $input, ExecutionContext $context): OperationResult
+            {
+                return new OperationResult(data: ['created' => true], dryRun: $context->dryRun);
+            }
+        };
+
+        $registry = new OperationRegistry([
+            $schemaOp,
+            $attachOp,
+            $createOp,
+            $healthOp,
+            $entityTypeCreateOp,
+        ]);
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        $response = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+
+        $encoded = json_encode($response->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        $decoded = json_decode($encoded, false, 512, JSON_THROW_ON_ERROR);
+        self::assertInstanceOf(stdClass::class, $decoded);
+        self::assertInstanceOf(stdClass::class, $decoded->result);
+        self::assertIsArray($decoded->result->tools);
+
+        $toolsByName = [];
+        foreach ($decoded->result->tools as $tool) {
+            self::assertInstanceOf(stdClass::class, $tool);
+            self::assertIsString($tool->name);
+            $toolsByName[$tool->name] = $tool;
+        }
+
+        self::assertArrayHasKey('entity_type_create', $toolsByName);
+        self::assertArrayHasKey('health_check', $toolsByName);
+        $tool = $toolsByName['entity_type_create'];
+
+        self::assertSame(
+            "Inspect existing entity types via `entity_schema`, attach via `field_instance_attach`, or call entity_schema. Then call entity_create.\nAlso check entity_schema again.",
+            $tool->description,
+        );
+
+        $schema = $tool->inputSchema;
+        self::assertInstanceOf(stdClass::class, $schema);
+        self::assertSame('Root schema referencing entity_schema and field_instance_attach.', $schema->description);
+
+        $props = $schema->properties;
+        self::assertInstanceOf(stdClass::class, $props);
+
+        // Property literally named 'description' keeps its object structure and untouched 'default'
+        self::assertInstanceOf(stdClass::class, $props->description);
+        self::assertSame('string', $props->description->type);
+        self::assertSame(
+            'Property literally named description citing entity_schema.',
+            $props->description->description,
+        );
+        self::assertSame('entity.schema', $props->description->default);
+
+        // Non-description fields (enum, pattern) remain untouched
+        self::assertInstanceOf(stdClass::class, $props->mode);
+        self::assertSame('Mode for entity_create (see entity_schema).', $props->mode->description);
+        self::assertSame(['entity.schema', 'field_instance.attach'], $props->mode->enum);
+        self::assertSame('^entity\\.schema$', $props->mode->pattern);
+
+        // Nested properties
+        self::assertInstanceOf(stdClass::class, $props->nested);
+        self::assertSame('Nested object citing entity_schema.', $props->nested->description);
+        self::assertInstanceOf(stdClass::class, $props->nested->properties);
+        self::assertInstanceOf(stdClass::class, $props->nested->properties->target);
+        self::assertSame('Deep target via field_instance_attach.', $props->nested->properties->target->description);
+
+        // Single items object
+        self::assertInstanceOf(stdClass::class, $props->single_items);
+        self::assertInstanceOf(stdClass::class, $props->single_items->items);
+        self::assertSame('Single items object citing entity_schema.', $props->single_items->items->description);
+        self::assertInstanceOf(stdClass::class, $props->single_items->items->properties);
+        self::assertInstanceOf(stdClass::class, $props->single_items->items->properties->op);
+        self::assertSame('Item op field_instance_attach.', $props->single_items->items->properties->op->description);
+
+        // Tuple items + prefixItems (including boolean entries)
+        self::assertInstanceOf(stdClass::class, $props->tuple_items);
+        self::assertIsArray($props->tuple_items->items);
+        self::assertFalse($props->tuple_items->items[0]);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->items[1]);
+        self::assertSame('Tuple item citing entity_schema.', $props->tuple_items->items[1]->description);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->items[1]->properties);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->items[1]->properties->nested);
+        self::assertSame(
+            'Tuple prop field_instance_attach.',
+            $props->tuple_items->items[1]->properties->nested->description,
+        );
+        self::assertIsArray($props->tuple_items->prefixItems);
+        self::assertTrue($props->tuple_items->prefixItems[0]);
+        self::assertInstanceOf(stdClass::class, $props->tuple_items->prefixItems[1]);
+        self::assertSame('Prefix item citing entity_create.', $props->tuple_items->prefixItems[1]->description);
+
+        // Combinators: anyOf, oneOf, allOf
+        self::assertInstanceOf(stdClass::class, $props->combinators);
+        self::assertIsArray($props->combinators->anyOf);
+        self::assertTrue($props->combinators->anyOf[0]);
+        self::assertInstanceOf(stdClass::class, $props->combinators->anyOf[1]);
+        self::assertSame('anyOf citing entity_schema.', $props->combinators->anyOf[1]->description);
+        self::assertIsArray($props->combinators->oneOf);
+        self::assertInstanceOf(stdClass::class, $props->combinators->oneOf[0]);
+        self::assertSame('oneOf citing field_instance_attach.', $props->combinators->oneOf[0]->description);
+        self::assertIsArray($props->combinators->allOf);
+        self::assertFalse($props->combinators->allOf[0]);
+        self::assertInstanceOf(stdClass::class, $props->combinators->allOf[1]);
+        self::assertSame('allOf citing entity_create.', $props->combinators->allOf[1]->description);
+
+        // additionalProperties (array + false) and empty stdClass {} normalization
+        self::assertInstanceOf(stdClass::class, $props->extra_map);
+        self::assertInstanceOf(stdClass::class, $props->extra_map->additionalProperties);
+        self::assertSame('Additional prop citing entity_schema.', $props->extra_map->additionalProperties->description);
+        self::assertInstanceOf(stdClass::class, $props->closed_map);
+        self::assertFalse($props->closed_map->additionalProperties);
+        self::assertInstanceOf(stdClass::class, $props->closed_map->properties);
+        self::assertSame([], get_object_vars($props->closed_map->properties));
+        self::assertInstanceOf(stdClass::class, $props->closed_map->{'$defs'});
+        self::assertSame([], get_object_vars($props->closed_map->{'$defs'}));
+        self::assertInstanceOf(stdClass::class, $props->closed_map->definitions);
+        self::assertSame([], get_object_vars($props->closed_map->definitions));
+        self::assertInstanceOf(stdClass::class, $props->closed_map->patternProperties);
+        self::assertSame([], get_object_vars($props->closed_map->patternProperties));
+        self::assertInstanceOf(stdClass::class, $props->closed_map->dependentSchemas);
+        self::assertSame([], get_object_vars($props->closed_map->dependentSchemas));
+
+        // patternProperties, $defs, definitions, dependentSchemas
+        self::assertInstanceOf(stdClass::class, $schema->patternProperties);
+        self::assertInstanceOf(stdClass::class, $schema->patternProperties->{'^x-'});
+        self::assertSame(
+            'Pattern prop citing entity_schema.',
+            $schema->patternProperties->{'^x-'}->description,
+        );
+
+        self::assertInstanceOf(stdClass::class, $schema->{'$defs'});
+        self::assertInstanceOf(stdClass::class, $schema->{'$defs'}->ref_op);
+        self::assertSame('Def citing field_instance_attach.', $schema->{'$defs'}->ref_op->description);
+        self::assertInstanceOf(stdClass::class, $schema->{'$defs'}->ref_op->properties);
+        self::assertInstanceOf(stdClass::class, $schema->{'$defs'}->ref_op->properties->inner);
+        self::assertSame('Def inner citing entity_schema.', $schema->{'$defs'}->ref_op->properties->inner->description);
+
+        self::assertInstanceOf(stdClass::class, $schema->definitions);
+        self::assertInstanceOf(stdClass::class, $schema->definitions->legacy_op);
+        self::assertSame('Legacy def citing entity_create.', $schema->definitions->legacy_op->description);
+
+        self::assertInstanceOf(stdClass::class, $schema->dependentSchemas);
+        self::assertInstanceOf(stdClass::class, $schema->dependentSchemas->mode);
+        self::assertSame('Dependent schema citing entity_schema.', $schema->dependentSchemas->mode->description);
+
+        // Injected dry_run & idempotency_key descriptions preserved
+        self::assertInstanceOf(stdClass::class, $props->dry_run);
+        self::assertSame('When true, validate and preview changes without persisting.', $props->dry_run->description);
+        self::assertInstanceOf(stdClass::class, $props->idempotency_key);
+        self::assertSame('Optional idempotency key for safe live-execution retries.', $props->idempotency_key->description);
+
+        // Registry OperationMetadata remains completely untouched with canonical dotted names
+        $storedMetadata = $registry->get('entity_type.create')->metadata();
+        self::assertStringContainsString('`entity.schema`', $storedMetadata->description);
+        self::assertStringContainsString('`field_instance.attach`', $storedMetadata->description);
+        $storedRootDesc = $storedMetadata->inputSchema['description'] ?? null;
+        self::assertSame('Root schema referencing entity.schema and field_instance.attach.', $storedRootDesc);
+    }
+
+    public function testToolsListRewritesLongestRegisteredOperationNamesFirst(): void
+    {
+        $registry = new OperationRegistry([
+            // Register shorter prefix operations BEFORE longer operations
+            $this->createStubOperation('op.a', []),
+            $this->createStubOperation('op.a:b', []),
+            $this->createStubOperation('user.role', []),
+            $this->createStubOperation('user.role.assign', []),
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'consumer.tool',
+                        description: 'Call op.a and op.a:b; also call user.role and user.role.assign.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'description' => 'Schema referencing op.a, op.a:b, user.role, and user.role.assign.',
+                            'properties' => [
+                                'step' => [
+                                    'type' => 'string',
+                                    'description' => 'Prefer op.a:b over op.a and user.role.assign over user.role.',
+                                ],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['ok' => true]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        $response = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+
+        /** @var list<array<string, mixed>> $tools */
+        $tools = self::requireMap($response->result)['tools'];
+        $toolsByName = [];
+        foreach ($tools as $tool) {
+            self::assertIsString($tool['name']);
+            $toolsByName[$tool['name']] = $tool;
+        }
+
+        self::assertArrayHasKey('consumer_tool', $toolsByName);
+        $consumer = $toolsByName['consumer_tool'];
+        self::assertSame(
+            'Call op_a and op_a_b; also call user_role and user_role_assign.',
+            $consumer['description'],
+        );
+
+        $schema = self::requireMap($consumer['inputSchema']);
+        self::assertSame(
+            'Schema referencing op_a, op_a_b, user_role, and user_role_assign.',
+            $schema['description'],
+        );
+        $step = self::requireMap(self::requireMap($schema['properties'])['step']);
+        self::assertSame(
+            'Prefer op_a_b over op_a and user_role_assign over user_role.',
+            $step['description'],
+        );
+
+        // Confirm tools/call still resolves the longer sanitized name
+        $call = $this->callTool($server, $actor, 2, 'op_a_b', []);
+        self::assertFalse($call['isError']);
+        self::assertSame('op.a:b', $call['payload']['operation']);
+    }
+
+    public function testToolsListPreservesNonOperationDottedTokensWildcardsUrisAndBoundaryCollisions(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createStubOperation('entity.schema', []),
+            $this->createStubOperation('entity.create', []),
+            $this->createStubOperation('entity.type', []),
+            $this->createStubOperation('config.set', []),
+            $this->createStubOperation('field_instance.attach', []),
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    $text = implode(' | ', [
+                        // Unregistered dotted config keys & trailing-dot config prefixes
+                        'admin.settings',
+                        'system.site',
+                        'field.instance.content.article.title',
+                        '"entity.type."',
+                        '`entity.schema.`',
+                        // Filenames
+                        'openapi.json',
+                        'composer.lock',
+                        'schema.v1.json',
+                        // Wildcards & permissions
+                        'entity.*.*.read',
+                        'field.instance.*',
+                        'entity.schema.*',
+                        '*.entity.schema',
+                        '*entity.schema',
+                        'entity.schema*',
+                        // URIs & paths
+                        'phrame://config/admin.settings',
+                        'phrame://schema/entities',
+                        'phrame://entity.schema',
+                        'entity.schema/subpath',
+                        '/api/entity.schema',
+                        // Neighbor & multi-segment collisions with registered ops
+                        'config.entity.schema',
+                        'entity.schema.extra',
+                        'entity.schema.v2',
+                        'my_entity.schema',
+                        'entity.schema_v2',
+                        'entity.schema-v2',
+                        'xentity.schema',
+                        'entity.schemax',
+                        'entity.create_batch',
+                        'foo-entity.schema',
+                        // Regex metacharacter quoting check ('.' must not match 'X')
+                        'entityXschema',
+                        // Case sensitivity
+                        'Entity.Schema',
+                        'ENTITY.SCHEMA',
+                        // Valid standalone & punctuation-wrapped references (SHOULD rewrite)
+                        '`entity.schema`',
+                        '(entity.schema)',
+                        'entity.schema, field_instance.attach',
+                        '"config.set"',
+                        'Use: entity.create.',
+                    ]);
+
+                    return new OperationMetadata(
+                        name: 'doc.op',
+                        description: $text,
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'notes' => [
+                                    'type' => 'string',
+                                    'description' => $text,
+                                ],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['ok' => true]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        $response = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $response);
+        self::assertFalse($response->isError());
+
+        /** @var list<array<string, mixed>> $tools */
+        $tools = self::requireMap($response->result)['tools'];
+        $docTool = null;
+        foreach ($tools as $tool) {
+            if ($tool['name'] === 'doc_op') {
+                $docTool = $tool;
+                break;
+            }
+        }
+        self::assertIsArray($docTool);
+
+        $expected = implode(' | ', [
+            'admin.settings',
+            'system.site',
+            'field.instance.content.article.title',
+            '"entity.type."',
+            '`entity.schema.`',
+            'openapi.json',
+            'composer.lock',
+            'schema.v1.json',
+            'entity.*.*.read',
+            'field.instance.*',
+            'entity.schema.*',
+            '*.entity.schema',
+            '*entity.schema',
+            'entity.schema*',
+            'phrame://config/admin.settings',
+            'phrame://schema/entities',
+            'phrame://entity.schema',
+            'entity.schema/subpath',
+            '/api/entity.schema',
+            'config.entity.schema',
+            'entity.schema.extra',
+            'entity.schema.v2',
+            'my_entity.schema',
+            'entity.schema_v2',
+            'entity.schema-v2',
+            'xentity.schema',
+            'entity.schemax',
+            'entity.create_batch',
+            'foo-entity.schema',
+            'entityXschema',
+            'Entity.Schema',
+            'ENTITY.SCHEMA',
+            '`entity_schema`',
+            '(entity_schema)',
+            'entity_schema, field_instance_attach',
+            '"config_set"',
+            'Use: entity_create.',
+        ]);
+
+        self::assertSame($expected, $docTool['description']);
+        $notes = self::requireMap(self::requireMap(self::requireMap($docTool['inputSchema'])['properties'])['notes']);
+        self::assertSame($expected, $notes['description']);
+    }
+
+    public function testToolsListRewritesHiddenSiblingReferencesAndLeavesResourcesAndNoDotRegistriesUntouched(): void
+    {
+        // Part A: Restricted actor visibility + resources/* invariance
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'visible.op',
+                        description: 'Calls hidden `secret.helper` and reads `entity.schema`.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'target' => [
+                                    'type' => 'string',
+                                    'description' => 'Uses secret.helper or entity.schema.',
+                                ],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        requiredPermissions: ['visible.use'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['ok' => true]);
+                }
+            },
+            $this->createStubOperation('secret.helper', ['secret.admin']),
+            $this->createStubOperation('entity.schema', ['schema.read']),
+        ]);
+
+        $enforcer = new class implements OperationVisibilityEnforcerInterface {
+            /** @var list<string> */
+            public array $seenOperations = [];
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $required = $requiredPermissions[0] ?? '';
+                if (!in_array($required, $actor->scopes(), true)) {
+                    throw new AuthorizationException(
+                        message: 'Denied',
+                        actorId: $actor->id(),
+                        operation: $operation,
+                        requiredPermissions: $requiredPermissions,
+                    );
+                }
+            }
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->seenOperations[] = $metadata->name;
+
+                $required = $metadata->requiredPermissions[0] ?? '';
+
+                return in_array($required, $actor->scopes(), true);
+            }
+        };
+
+        $resourceProvider = new class implements McpResourceProviderInterface {
+            public function supports(string $uri): bool
+            {
+                return $uri === 'phrame://docs/ops';
+            }
+
+            public function listResources(ActorInterface $actor): array
+            {
+                return [
+                    new ResourceDefinition(
+                        uri: 'phrame://docs/ops',
+                        name: 'Operations Doc',
+                        description: 'Canonical names: secret.helper and entity.schema.',
+                    ),
+                ];
+            }
+
+            public function read(string $uri, ActorInterface $actor): ResourceContent
+            {
+                return new ResourceContent(
+                    uri: $uri,
+                    mimeType: 'application/json',
+                    text: json_encode(['ops' => ['secret.helper', 'entity.schema']], JSON_THROW_ON_ERROR),
+                );
+            }
+        };
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: $enforcer,
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus, [$resourceProvider], policyEnforcer: $enforcer);
+        $restricted = new AuthenticatedActor('agent-limited', ActorType::Agent, ['visible.use']);
+
+        $toolsResp = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $restricted,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $toolsResp);
+        self::assertFalse($toolsResp->isError());
+        self::assertSame(['visible.op', 'secret.helper', 'entity.schema'], $enforcer->seenOperations);
+
+        /** @var list<array<string, mixed>> $tools */
+        $tools = self::requireMap($toolsResp->result)['tools'];
+        self::assertCount(1, $tools);
+        self::assertSame('visible_op', $tools[0]['name']);
+        self::assertSame(
+            'Calls hidden `secret_helper` and reads `entity_schema`.',
+            $tools[0]['description'],
+        );
+        $targetProp = self::requireMap(
+            self::requireMap(self::requireMap($tools[0]['inputSchema'])['properties'])['target'],
+        );
+        self::assertSame('Uses secret_helper or entity_schema.', $targetProp['description']);
+
+        // resources/list & resources/read stay canonical and untouched
+        $resourcesList = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/list']),
+            $restricted,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $resourcesList);
+        /** @var list<array<string, mixed>> $resources */
+        $resources = self::requireMap($resourcesList->result)['resources'];
+        self::assertSame('Canonical names: secret.helper and entity.schema.', $resources[0]['description']);
+
+        $resourceRead = $this->readResource($server, $restricted, 3, 'phrame://docs/ops');
+        self::assertSame(['secret.helper', 'entity.schema'], $resourceRead['ops']);
+
+        // Part B: No-dot registry leaves descriptions completely untouched
+        $noDotRegistry = new OperationRegistry([
+            $this->createStubOperation('ping', []),
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'health_check',
+                        description: 'Ping health_check and entity.schema without rewriting.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'description' => 'Schema for ping and entity.schema.',
+                        ],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['healthy' => true]);
+                }
+            },
+        ]);
+        $noDotBus = new OperationBus(
+            registry: $noDotRegistry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $noDotServer = new McpServer($noDotRegistry, $noDotBus);
+        $noDotResp = $noDotServer->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 4, 'method' => 'tools/list']),
+            $restricted,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $noDotResp);
+        /** @var list<array<string, mixed>> $noDotTools */
+        $noDotTools = self::requireMap($noDotResp->result)['tools'];
+        self::assertSame('health_check', $noDotTools[1]['name']);
+        self::assertSame('Ping health_check and entity.schema without rewriting.', $noDotTools[1]['description']);
+        self::assertSame(
+            'Schema for ping and entity.schema.',
+            self::requireMap($noDotTools[1]['inputSchema'])['description'],
+        );
+
+        $healthCall = $this->callTool($noDotServer, $restricted, 5, 'health_check', []);
+        self::assertFalse($healthCall['isError']);
+        self::assertSame(['healthy' => true], $healthCall['payload']['data']);
+
+        // Part C: Full booted server tools/list still preserves DEFAULT_INSTRUCTIONS and valid tools
+        $fullServer = $this->bootFullServer()['server'];
+        $admin = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+        $fullInit = $fullServer->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 6, 'method' => 'initialize']),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $fullInit);
+        self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, self::requireMap($fullInit->result)['instructions']);
+
+        $fullList = $fullServer->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 7, 'method' => 'tools/list']),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $fullList);
+        self::assertFalse($fullList->isError());
+    }
+
     /**
      * @return list<string>
      */
