@@ -8,27 +8,27 @@
     "repositories": [
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/core.git"
+            "url": "https://github.com/PhrameCMS/core.git"
         },
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/database.git"
+            "url": "https://github.com/PhrameCMS/database.git"
         },
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/config.git"
+            "url": "https://github.com/PhrameCMS/config.git"
         },
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/routing.git"
+            "url": "https://github.com/PhrameCMS/routing.git"
         },
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/user.git"
+            "url": "https://github.com/PhrameCMS/user.git"
         },
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/entity.git"
+            "url": "https://github.com/PhrameCMS/entity.git"
         }
     ],
     "require": {

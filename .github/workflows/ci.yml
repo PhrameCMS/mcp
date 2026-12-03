@@ -53,7 +53,7 @@ jobs:
     name: Quality, Tests & Mutation Check
     runs-on: ubuntu-latest
     container:
-      image: git.itsup.dk/phramecms/ci-php:8.5
+      image: ghcr.io/phramecms/ci-php:8.5
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -64,7 +64,7 @@ jobs:
 
       - name: Initialize job summary
         run: |
-          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-${FORGEJO_STEP_SUMMARY:-}}"
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
           if [ -n "$SUMMARY_FILE" ]; then
             : > "$SUMMARY_FILE" || true
           fi
@@ -164,7 +164,7 @@ jobs:
             "--only-covering-test-cases"
           )
 
-          if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -z "${FORGEJO:-}" ] && [ -z "${GITEA_ACTIONS:-}" ]; then
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
             INFECTION_ARGS+=("--logger-github")
           fi
 
@@ -183,7 +183,7 @@ jobs:
           INFECTION_EXIT=0
           php -d memory_limit=1G vendor/bin/infection "${INFECTION_ARGS[@]}" || INFECTION_EXIT=$?
 
-          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-${FORGEJO_STEP_SUMMARY:-}}"
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
           if [ -n "$SUMMARY_FILE" ] && [ -w "$SUMMARY_FILE" ] && [ -f var/coverage/infection-summary.log ]; then
             {
               echo "### Mutation Testing Summary (Infection)"
