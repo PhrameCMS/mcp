@@ -111,7 +111,14 @@ jobs:
 
       - name: Validate & Install Composer dependencies
         if: steps.has_composer.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          composer config --global github-protocols https
+          if [ -n "${GH_TOKEN:-}" ]; then
+            composer config --global github-oauth.github.com "$GH_TOKEN"
+          fi
           composer validate --strict --no-check-publish
           composer install --no-interaction --prefer-dist --no-progress
 
