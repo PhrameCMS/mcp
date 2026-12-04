@@ -10,8 +10,8 @@
 - Never execute unauthenticated or unscoped mutations when `PolicyEnforcerInterface` is active
 - Stdio transport MUST keep stdout strictly JSON-RPC (logs/diagnostics go to stderr only)
 
-## Dependencies (Early `0.x` GitHub VCS)
-- `phramecms/core` (optional `phramecms/user`, `phramecms/routing`) via `https://github.com/PhrameCMS/*.git`
+## Dependencies
+- `phramecms/core` (optional `phramecms/user`, `phramecms/routing`) (`^0.1` via Packagist)
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
