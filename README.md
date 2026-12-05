@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/PhrameCMS/.github/main/brand/logo-mark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/PhrameCMS/.github/main/brand/logo-mark.svg">
+    <img src="https://raw.githubusercontent.com/PhrameCMS/.github/main/brand/logo-mark.svg" alt="PhrameCMS" width="40" height="40">
+  </picture>
+</p>
+
 # PhrameCMS MCP Server (`phramecms/mcp`)
 
 Native **Model Context Protocol (MCP)** server module for **PhrameCMS**, enabling AI agents to reliably inspect schemas and manage content and configuration out of the box.
