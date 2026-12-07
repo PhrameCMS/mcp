@@ -3,11 +3,12 @@ name: AI Review Carryover
 on:
   pull_request_target:
     types: [synchronize]
+  pull_request_review:
+    types: [submitted]
 
 permissions: {}
 
 jobs:
   carryover:
-    if: github.event.pull_request.head.repo.full_name == github.repository
     uses: PhrameCMS/.github/.github/workflows/reusable-ai-review-carryover.yml@main
     secrets: inherit

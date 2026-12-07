@@ -1,0 +1,14 @@
+name: AI Review Fork Bridge
+
+on:
+  workflow_run:
+    workflows: ["AI Review Carryover"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  bridge:
+    if: github.event.workflow_run.event == 'pull_request_review' && github.event.workflow_run.head_repository.full_name != github.repository
+    uses: PhrameCMS/.github/.github/workflows/reusable-ai-review-carryover.yml@main
+    secrets: inherit
