@@ -5,15 +5,15 @@
     "license": "MIT",
     "require": {
         "php": "^8.5",
-        "phramecms/core": "^0.1"
+        "phramecms/core": "^0.2"
     },
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
         "infection/infection": "^0.35.12",
-        "phramecms/config": "^0.1",
-        "phramecms/entity": "^0.1",
-        "phramecms/routing": "^0.1",
-        "phramecms/user": "^0.1",
+        "phramecms/config": "^0.2",
+        "phramecms/entity": "^0.2",
+        "phramecms/routing": "^0.2",
+        "phramecms/user": "^0.2",
         "phpstan/phpstan": "^2.1",
         "phpunit/phpunit": "^13.0",
         "spaze/phpstan-disallowed-calls": "^4.15"
@@ -36,7 +36,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.1.x-dev"
+            "dev-main": "0.2.x-dev"
         }
     },
     "config": {
