@@ -3,7 +3,7 @@
 > Shared ecosystem rules: [`PhrameCMS/cms/docs/agentic-workflow.md`](https://github.com/PhrameCMS/cms/blob/main/docs/agentic-workflow.md)
 
 ## Module Purpose
-`phramecms/mcp` provides a native **Model Context Protocol (MCP)** JSON-RPC 2.0 server (stdio and Streamable HTTP `/mcp`) that auto-exposes PhrameCMS schemas/content/config/audit as MCP Resources and Core `OperationInterface` handlers as MCP Tools.
+`phramecms/mcp` provides a native **Model Context Protocol (MCP)** JSON-RPC 2.0 server (stdio and Streamable HTTP `/mcp`) that auto-exposes PhrameCMS schemas/content/config/audit/proposals as MCP Resources and Core `OperationInterface` handlers as MCP Tools.
 
 ## Strict Boundaries (Non-Goals)
 - ZERO duplicated business logic — every tool call MUST execute through Core's `OperationBus`
@@ -11,7 +11,8 @@
 - Stdio transport MUST keep stdout strictly JSON-RPC (logs/diagnostics go to stderr only)
 
 ## Dependencies
-- `phramecms/core` (optional `phramecms/user`, `phramecms/routing`) (`^0.1` via Packagist)
+- Required: `phramecms/core` (`^0.2` via Packagist), `composer-runtime-api` (`^2.0`), `psr/container` (`^2.0`), `psr/http-factory` (`^1.0`), `psr/http-message` (`^2.0`), `psr/http-server-handler` (`^1.0`)
+- Optional (`suggest`, `^0.2` via Packagist): `phramecms/config`, `phramecms/entity`, `phramecms/proposal`, `phramecms/routing`, `phramecms/user`
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
