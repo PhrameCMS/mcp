@@ -436,4 +436,137 @@ final class StdioTransportTest extends TestCase
         self::assertStringContainsString('"properties":{}', $rawOutput);
         self::assertStringNotContainsString('"properties":[]', $rawOutput);
     }
+
+    public function testRejectsOversizedLineDrainsRemainderAndProcessesNextValidRequest(): void
+    {
+        $registry = new OperationRegistry();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+
+        $exactPing = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+        $maxLineBytes = strlen($exactPing);
+
+        $input = fopen('php://memory', 'r+b');
+        $output = fopen('php://memory', 'r+b');
+        $error = fopen('php://memory', 'r+b');
+        self::assertIsResource($input);
+        self::assertIsResource($output);
+        self::assertIsResource($error);
+
+        // 1. Exact boundary with \n -> succeeds
+        // 2. Exact boundary with \r\n -> succeeds
+        // 3. One byte over limit with \n -> rejected
+        // 4. One byte over limit with \r\n -> rejected and drained
+        // 5. Large multi-chunk oversized line (> 8 KiB) -> rejected and drained
+        // 6. Subsequent valid ping (without trailing newline at EOF) -> succeeds
+        $streamData = $exactPing . "\n"
+            . '{"jsonrpc":"2.0","id":2,"method":"ping"}' . "\r\n"
+            . $exactPing . " \n"
+            . $exactPing . " \r\n"
+            . '{"jsonrpc":"2.0","id":3,"method":"ping","params":{"pad":"' . str_repeat('a', 20_000) . '"}}' . "\n"
+            . '{"jsonrpc":"2.0","id":4,"method":"ping"}';
+
+        fwrite($input, $streamData);
+        rewind($input);
+
+        $transport = new StdioTransport($server, $input, $output, $error, maxLineBytes: $maxLineBytes);
+        $transport->run();
+
+        rewind($output);
+        $rawOutput = stream_get_contents($output);
+        self::assertIsString($rawOutput);
+
+        rewind($error);
+        $rawError = stream_get_contents($error);
+        self::assertIsString($rawError);
+
+        fclose($input);
+        fclose($output);
+        fclose($error);
+
+        $outputLines = explode("\n", rtrim($rawOutput, "\n"));
+        self::assertCount(6, $outputLines);
+
+        $decoded = array_map(
+            static function (string $line): array {
+                $data = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+                self::assertIsArray($data);
+
+                return $data;
+            },
+            $outputLines,
+        );
+
+        // Line 1 & 2: exact boundary requests succeeded
+        self::assertSame(1, $decoded[0]['id']);
+        self::assertArrayHasKey('result', $decoded[0]);
+        self::assertSame(2, $decoded[1]['id']);
+        self::assertArrayHasKey('result', $decoded[1]);
+
+        // Lines 3, 4, 5: oversized lines rejected with -32600 and id null
+        $expectedErrorMessage = sprintf('Request line exceeds maximum allowed size of %d bytes.', $maxLineBytes);
+        foreach ([2, 3, 4] as $index) {
+            self::assertNull($decoded[$index]['id']);
+            self::assertIsArray($decoded[$index]['error']);
+            self::assertSame(JsonRpcError::INVALID_REQUEST, $decoded[$index]['error']['code']);
+            self::assertSame($expectedErrorMessage, $decoded[$index]['error']['message']);
+        }
+
+        // Line 6: subsequent valid request after draining multi-chunk oversized line succeeded
+        self::assertSame(4, $decoded[5]['id']);
+        self::assertArrayHasKey('result', $decoded[5]);
+
+        self::assertStringContainsString('[phramecms-mcp] ' . $expectedErrorMessage, $rawError);
+    }
+
+    public function testRejectsOversizedFinalLineWithoutTrailingNewlineAndNonPositiveMaxLineBytes(): void
+    {
+        $registry = new OperationRegistry();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+
+        $input = fopen('php://memory', 'r+b');
+        $output = fopen('php://memory', 'r+b');
+        $error = fopen('php://memory', 'r+b');
+        self::assertIsResource($input);
+        self::assertIsResource($output);
+        self::assertIsResource($error);
+
+        fwrite($input, str_repeat('z', 25));
+        rewind($input);
+
+        $transport = new StdioTransport($server, $input, $output, $error, maxLineBytes: 10);
+        $transport->run();
+
+        rewind($output);
+        $rawOutput = stream_get_contents($output);
+        self::assertIsString($rawOutput);
+
+        fclose($input);
+        fclose($output);
+        fclose($error);
+
+        $decoded = json_decode(trim($rawOutput), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertNull($decoded['id']);
+        self::assertIsArray($decoded['error']);
+        self::assertSame(JsonRpcError::INVALID_REQUEST, $decoded['error']['code']);
+
+        try {
+            new StdioTransport($server, maxLineBytes: 0);
+            self::fail('Expected InvalidArgumentException for non-positive maxLineBytes.');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('maxLineBytes', $e->getMessage());
+        }
+    }
 }

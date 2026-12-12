@@ -34,6 +34,9 @@ final readonly class McpModule implements ModuleInterface
     public const string NAME = 'phrame.mcp';
     public const string DEFAULT_HTTP_PATH = '/mcp';
 
+    /**
+     * @param list<string> $allowedOrigins
+     */
     public function __construct(
         private string $serverName = 'phramecms-mcp',
         private string $serverVersion = '0.1.0',
@@ -42,6 +45,9 @@ final readonly class McpModule implements ModuleInterface
         private int $auditDefaultLimit = 50,
         private int $proposalDefaultLimit = ProposalResourceProvider::DEFAULT_LIMIT,
         private ?string $instructions = McpServer::DEFAULT_INSTRUCTIONS,
+        private array $allowedOrigins = [],
+        private int $maxBodyBytes = HttpMcpHandler::DEFAULT_MAX_BODY_BYTES,
+        private int $maxLineBytes = StdioTransport::DEFAULT_MAX_LINE_BYTES,
     ) {}
 
     public function name(): string
@@ -163,10 +169,12 @@ final readonly class McpModule implements ModuleInterface
         );
         $builder->alias(McpServerInterface::class, McpServer::class);
 
+        $maxLineBytes = $this->maxLineBytes;
         $builder->singleton(
             StdioTransport::class,
             static fn(ContainerInterface $container): StdioTransport => new StdioTransport(
                 server: self::resolveTypedService($container, McpServerInterface::class),
+                maxLineBytes: $maxLineBytes,
             ),
         );
 
@@ -175,12 +183,16 @@ final readonly class McpModule implements ModuleInterface
             && interface_exists(RouteProviderInterface::class)
             && interface_exists(RequestHandlerInterface::class)
         ) {
+            $allowedOrigins = $this->allowedOrigins;
+            $maxBodyBytes = $this->maxBodyBytes;
             $builder->singleton(
                 HttpMcpHandler::class,
                 static fn(ContainerInterface $container): HttpMcpHandler => new HttpMcpHandler(
                     server: self::resolveTypedService($container, McpServerInterface::class),
                     responseFactory: self::resolveTypedService($container, ResponseFactoryInterface::class),
                     streamFactory: self::resolveTypedService($container, StreamFactoryInterface::class),
+                    allowedOrigins: $allowedOrigins,
+                    maxBodyBytes: $maxBodyBytes,
                 ),
             );
 

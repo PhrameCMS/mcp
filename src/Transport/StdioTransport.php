@@ -17,6 +17,8 @@ use Throwable;
 
 final class StdioTransport
 {
+    public const int DEFAULT_MAX_LINE_BYTES = 1_048_576;
+
     private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
 
     /** @var resource|null */
@@ -38,10 +40,18 @@ final class StdioTransport
         mixed $input = null,
         mixed $output = null,
         mixed $error = null,
+        private readonly int $maxLineBytes = self::DEFAULT_MAX_LINE_BYTES,
     ) {
         self::assertOptionalStream($input, 'input');
         self::assertOptionalStream($output, 'output');
         self::assertOptionalStream($error, 'error');
+
+        if ($maxLineBytes < 1) {
+            throw new InvalidArgumentException(sprintf(
+                'StdioTransport maxLineBytes must be at least 1, got %d.',
+                $maxLineBytes,
+            ));
+        }
 
         $this->input = $input;
         $this->output = $output;
@@ -56,13 +66,88 @@ final class StdioTransport
 
         $resolvedActor = $actor ?? self::defaultActor();
 
-        while (($rawLine = fgets($input)) !== false) {
-            $line = trim($rawLine);
+        while (($read = $this->readLine($input)) !== null) {
+            if ($read['exceeded']) {
+                $message = sprintf('Request line exceeds maximum allowed size of %d bytes.', $this->maxLineBytes);
+                $this->writeError($error, $message);
+                $this->writeResponse(
+                    $output,
+                    JsonRpcResponse::error(
+                        null,
+                        new JsonRpcError(JsonRpcError::INVALID_REQUEST, $message),
+                    ),
+                );
+                continue;
+            }
+
+            $line = trim($read['line']);
             if ($line === '') {
                 continue;
             }
 
             $this->processLine($line, $resolvedActor, $output, $error);
+        }
+    }
+
+    /**
+     * @param resource $input
+     *
+     * @return array{line: string, exceeded: bool}|null
+     */
+    private function readLine(mixed $input): ?array
+    {
+        $buffer = '';
+        $maxBuffer = $this->maxLineBytes + 2;
+
+        while (true) {
+            $remaining = $maxBuffer - strlen($buffer);
+            if ($remaining < 1) {
+                $this->drainLine($input);
+
+                return ['line' => '', 'exceeded' => true];
+            }
+
+            $chunk = fgets($input, $remaining + 1);
+
+            if ($chunk === false) {
+                if ($buffer === '') {
+                    return null;
+                }
+
+                break;
+            }
+
+            $buffer .= $chunk;
+
+            if (str_ends_with($buffer, "\n")) {
+                break;
+            }
+        }
+
+        if (str_ends_with($buffer, "\r\n")) {
+            $payload = substr($buffer, 0, -2);
+        } elseif (str_ends_with($buffer, "\n")) {
+            $payload = substr($buffer, 0, -1);
+        } else {
+            $payload = $buffer;
+        }
+
+        if (strlen($payload) > $this->maxLineBytes) {
+            return ['line' => '', 'exceeded' => true];
+        }
+
+        return ['line' => $payload, 'exceeded' => false];
+    }
+
+    /**
+     * @param resource $input
+     */
+    private function drainLine(mixed $input): void
+    {
+        while (($chunk = fgets($input, 8192)) !== false) {
+            if (str_ends_with($chunk, "\n")) {
+                return;
+            }
         }
     }
 

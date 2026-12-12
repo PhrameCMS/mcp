@@ -207,15 +207,18 @@ final class McpModuleTest extends TestCase
         $notifRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream('{"jsonrpc":"2.0","method":"notifications/initialized"}'));
         $notifResponse = $httpKernel->handle($notifRequest);
         self::assertSame(202, $notifResponse->getStatusCode());
+        self::assertSame(HttpMcpHandler::CACHE_CONTROL, $notifResponse->getHeaderLine('Cache-Control'));
         self::assertSame('', (string) $notifResponse->getBody());
 
         // 4. Authenticated invalid JSON returns 400 / -32700
         $badJsonRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream('{broken'));
         $badJsonResponse = $httpKernel->handle($badJsonRequest);
         self::assertSame(400, $badJsonResponse->getStatusCode());
@@ -228,6 +231,7 @@ final class McpModuleTest extends TestCase
         $setRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream(json_encode([
                 'jsonrpc' => '2.0',
                 'id' => 2,
@@ -252,6 +256,7 @@ final class McpModuleTest extends TestCase
         $deniedRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $readOnlyToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream(json_encode([
                 'jsonrpc' => '2.0',
                 'id' => 3,
@@ -280,6 +285,7 @@ final class McpModuleTest extends TestCase
         $readConfigRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream(json_encode([
                 'jsonrpc' => '2.0',
                 'id' => 4,
@@ -305,6 +311,7 @@ final class McpModuleTest extends TestCase
         $schemaConfigRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream(json_encode([
                 'jsonrpc' => '2.0',
                 'id' => 5,
@@ -325,6 +332,7 @@ final class McpModuleTest extends TestCase
         $auditRecentRequest = $factory
             ->createServerRequest('POST', '/mcp')
             ->withHeader('Authorization', 'Bearer ' . $adminToken->plaintextToken)
+            ->withHeader('Content-Type', 'application/json')
             ->withBody($factory->createStream(json_encode([
                 'jsonrpc' => '2.0',
                 'id' => 6,
@@ -943,6 +951,79 @@ final class McpModuleTest extends TestCase
             self::assertInstanceOf(JsonRpcResponse::class, $omittedInit);
             self::assertIsArray($omittedInit->result);
             self::assertArrayNotHasKey('instructions', $omittedInit->result);
+        }
+    }
+
+    public function testMcpModuleForwardsTransportHardeningOptions(): void
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new UserModule(),
+            new RoutingModule(),
+            new McpModule(
+                allowedOrigins: ['https://studio.example.com'],
+                maxBodyBytes: 64,
+                maxLineBytes: 32,
+            ),
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        $httpKernel = $container->get(HttpKernel::class);
+        $tokenManager = $container->get(AgentTokenManager::class);
+        $stdioTransport = $container->get(StdioTransport::class);
+        self::assertInstanceOf(HttpKernel::class, $httpKernel);
+        self::assertInstanceOf(AgentTokenManager::class, $tokenManager);
+        self::assertInstanceOf(StdioTransport::class, $stdioTransport);
+
+        $token = $tokenManager->issue('agent-hardened', ['*']);
+        $factory = new Psr17Factory();
+
+        // Allowlisted Origin passes
+        $allowedResponse = $httpKernel->handle(
+            $factory
+                ->createServerRequest('POST', '/mcp')
+                ->withHeader('Authorization', 'Bearer ' . $token->plaintextToken)
+                ->withHeader('Content-Type', 'application/json')
+                ->withHeader('Origin', 'https://studio.example.com')
+                ->withBody($factory->createStream('{"jsonrpc":"2.0","id":1,"method":"ping"}')),
+        );
+        self::assertSame(200, $allowedResponse->getStatusCode());
+
+        // Non-allowlisted Origin is rejected with 403
+        $deniedOriginResponse = $httpKernel->handle(
+            $factory
+                ->createServerRequest('POST', '/mcp')
+                ->withHeader('Authorization', 'Bearer ' . $token->plaintextToken)
+                ->withHeader('Content-Type', 'application/json')
+                ->withHeader('Origin', 'https://evil.example.com')
+                ->withBody($factory->createStream('{"jsonrpc":"2.0","id":1,"method":"ping"}')),
+        );
+        self::assertSame(403, $deniedOriginResponse->getStatusCode());
+
+        // Oversized body (> 64 bytes) is rejected with 413
+        $tooLargeResponse = $httpKernel->handle(
+            $factory
+                ->createServerRequest('POST', '/mcp')
+                ->withHeader('Authorization', 'Bearer ' . $token->plaintextToken)
+                ->withHeader('Content-Type', 'application/json')
+                ->withBody($factory->createStream(str_repeat(' ', 65))),
+        );
+        self::assertSame(413, $tooLargeResponse->getStatusCode());
+
+        // Invalid maxLineBytes forwarded to StdioTransport triggers InvalidArgumentException via ContainerException
+        $badStdioKernel = new Kernel([
+            new DatabaseModule('memory'),
+            new UserModule(),
+            new McpModule(maxLineBytes: 0),
+        ]);
+        $badStdioKernel->boot();
+
+        try {
+            $badStdioKernel->container()->get(StdioTransport::class);
+            self::fail('Expected ContainerException when McpModule forwards invalid maxLineBytes.');
+        } catch (ContainerException $e) {
+            self::assertStringContainsString('maxLineBytes', $e->getMessage());
         }
     }
 
