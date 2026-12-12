@@ -13,8 +13,8 @@
         "summary": "var/coverage/infection-summary.log"
     },
     "tmpDir": "var/cache/infection",
-    "minMsi": 70,
-    "minCoveredMsi": 70,
+    "minMsi": 85,
+    "minCoveredMsi": 85,
     "mutators": {
         "@default": true
     }

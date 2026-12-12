@@ -61,6 +61,13 @@ final class AuditResourceProviderTest extends TestCase
             }
         });
 
+        $defaultProvider = new AuditResourceProvider($registry, $this->createBus($registry));
+        $defaultContent = $defaultProvider->read('phrame://audit/recent', $actor);
+        $defaultDecoded = json_decode($defaultContent->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($defaultDecoded);
+        self::assertSame(AuditResourceProvider::DEFAULT_LIMIT, $defaultDecoded['limit']);
+        self::assertSame(50, $defaultDecoded['limit']);
+
         $provider = new AuditResourceProvider($registry, $this->createBus($registry), 25);
         $resources = $provider->listResources($actor);
         self::assertCount(1, $resources);

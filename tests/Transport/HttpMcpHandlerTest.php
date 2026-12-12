@@ -153,8 +153,10 @@ final class HttpMcpHandlerTest extends TestCase
 
         $problem = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($problem);
+        self::assertSame(HttpMcpHandler::UNAUTHORIZED_TYPE, $problem['type']);
         self::assertSame(401, $problem['status']);
         self::assertSame('Unauthorized', $problem['title']);
+        self::assertSame('Authentication required.', $problem['detail']);
         self::assertSame('/mcp', $problem['instance']);
 
         $wrongAttributeRequest = $factory

@@ -140,6 +140,13 @@ final class ConfigResourceProviderTest extends TestCase
                         ]);
                     }
 
+                    if ($input['name'] === 'missing.exists_key') {
+                        return new OperationResult(data: [
+                            'name' => 'missing.exists_key',
+                            'data' => ['site_name' => 'No Exists Key'],
+                        ]);
+                    }
+
                     return new OperationResult(data: [
                         'name' => $input['name'],
                         'exists' => true,
@@ -198,6 +205,13 @@ final class ConfigResourceProviderTest extends TestCase
             self::fail('Expected ResourceNotFoundException for missing config.');
         } catch (ResourceNotFoundException $e) {
             self::assertSame('phrame://config/missing.config', $e->uri());
+        }
+
+        try {
+            $provider->read('phrame://config/missing.exists_key', $actor);
+            self::fail('Expected ResourceNotFoundException when exists key is omitted.');
+        } catch (ResourceNotFoundException $e) {
+            self::assertSame('phrame://config/missing.exists_key', $e->uri());
         }
 
         try {
