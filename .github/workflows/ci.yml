@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -55,6 +58,8 @@ jobs:
     container:
       image: ghcr.io/phramecms/ci-php:8.5
     timeout-minutes: 20
+    env:
+      COMPOSER_CACHE_DIR: /tmp/composer-cache
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,7 +96,7 @@ jobs:
         id: composer-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/composer
+          path: ${{ env.COMPOSER_CACHE_DIR }}
           key: ${{ runner.os }}-php85-composer-${{ hashFiles('composer.json') }}
           restore-keys: |
             ${{ runner.os }}-php85-composer-
@@ -206,7 +211,7 @@ jobs:
         if: steps.has_composer.outputs.exists == 'true' && github.ref == 'refs/heads/main' && steps.composer-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/composer
+          path: ${{ env.COMPOSER_CACHE_DIR }}
           key: ${{ runner.os }}-php85-composer-${{ hashFiles('composer.json') }}
 
       - name: Save QA tools cache
