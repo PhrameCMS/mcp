@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Tests\Resource;
 
 use InvalidArgumentException;
+use LogicException;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -190,6 +192,99 @@ final class AuditResourceProviderTest extends TestCase
         self::assertSame('audit.list', $allowingEnforcer->calls[0]['operation']);
         self::assertSame(['audit.read'], $allowingEnforcer->calls[0]['requiredPermissions']);
         self::assertSame([], $auditLogger->all());
+    }
+
+    public function testListResourcesPrefersCanDiscoverWhenPolicyEnforcerSupportsVisibility(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'audit.list',
+                        description: 'Query audit log',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                        requiredPermissions: ['audit.read'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['records' => [], 'count' => 0, 'limit' => 50]);
+                }
+            },
+        ]);
+        $bus = $this->createBus($registry);
+        $actor = $this->createActor();
+
+        $createVisibilityEnforcer = static fn(bool $allow): OperationVisibilityEnforcerInterface => new class ($allow) implements OperationVisibilityEnforcerInterface {
+            public int $canDiscoverCalls = 0;
+
+            public function __construct(private readonly bool $allow) {}
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->canDiscoverCalls++;
+
+                return $this->allow && $metadata->name === 'audit.list';
+            }
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                throw new LogicException('assertAllowed() must not be called when canDiscover() is available.');
+            }
+        };
+
+        $denying = $createVisibilityEnforcer(false);
+        $deniedProvider = new AuditResourceProvider($registry, $bus, AuditResourceProvider::DEFAULT_LIMIT, $denying);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertSame(1, $denying->canDiscoverCalls);
+
+        $allowing = $createVisibilityEnforcer(true);
+        $allowedProvider = new AuditResourceProvider($registry, $bus, AuditResourceProvider::DEFAULT_LIMIT, $allowing);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(AuditResourceProvider::RECENT_URI, $resources[0]->uri);
+        self::assertSame(1, $allowing->canDiscoverCalls);
+    }
+
+    public function testReadSubstitutesInvalidUtf8BytesInAuditPayload(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'audit.list',
+                        description: 'Query audit log',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: [
+                        'records' => [['detail' => "audit-\xB1\x31"]],
+                        'count' => 1,
+                        'limit' => $input['limit'],
+                    ]);
+                }
+            },
+        ]);
+
+        $provider = new AuditResourceProvider($registry, $this->createBus($registry));
+        $content = $provider->read(AuditResourceProvider::RECENT_URI, $this->createActor());
+        $decoded = json_decode($content->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertIsArray($decoded['records']);
+        self::assertIsArray($decoded['records'][0]);
+        self::assertSame("audit-\u{FFFD}1", $decoded['records'][0]['detail']);
     }
 
     private function createBus(OperationRegistry $registry): OperationBus

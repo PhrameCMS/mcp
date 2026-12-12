@@ -87,7 +87,8 @@ final class McpServerTest extends TestCase
         self::assertStringContainsString('"resources":{}', $initJson);
         $initResult = self::requireMap($initResponse->result);
         self::assertSame('2025-03-26', $initResult['protocolVersion']);
-        self::assertSame(['name' => 'phramecms-mcp', 'version' => '0.1.0'], $initResult['serverInfo']);
+        self::assertSame(['name' => 'phramecms-mcp', 'version' => McpServer::DEFAULT_SERVER_VERSION], $initResult['serverInfo']);
+        self::assertSame('0.2.0', McpServer::DEFAULT_SERVER_VERSION);
         self::assertSame(McpServer::DEFAULT_INSTRUCTIONS, $initResult['instructions']);
 
         // 2. notifications/initialized (notification -> null; with id -> INVALID_REQUEST)
@@ -2868,6 +2869,148 @@ final class McpServerTest extends TestCase
         $resources = self::requireMap($response->result)['resources'];
 
         return array_map(static fn(array $resource): string => $resource['uri'], $resources);
+    }
+
+    public function testMutatingOperationWithoutDryRunAdvertisesIdempotencyKeyOnly(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'proposal.reject',
+                        description: 'Reject a pending change proposal.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                            ],
+                            'required' => ['id'],
+                            'additionalProperties' => false,
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['rejected' => $input['id']]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'preview.only',
+                        description: 'Read-only preview operation.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [],
+                            'additionalProperties' => false,
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['ok' => true]);
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        $listResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $actor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $listResponse);
+        self::assertFalse($listResponse->isError());
+        $result = self::requireMap($listResponse->result);
+        /** @var list<array{name: string, inputSchema: array<string, mixed>}> $tools */
+        $tools = $result['tools'];
+        $byName = [];
+        foreach ($tools as $tool) {
+            $byName[$tool['name']] = $tool;
+        }
+
+        $rejectProps = self::requireMap($byName['proposal_reject']['inputSchema']['properties']);
+        self::assertArrayHasKey('id', $rejectProps);
+        self::assertArrayHasKey('idempotency_key', $rejectProps);
+        self::assertArrayNotHasKey('dry_run', $rejectProps);
+
+        $previewProps = self::requireMap($byName['preview_only']['inputSchema']['properties']);
+        self::assertArrayHasKey('dry_run', $previewProps);
+        self::assertArrayHasKey('idempotency_key', $previewProps);
+    }
+
+    public function testToolsCallSubstitutesInvalidUtf8InResultsAndErrorMessages(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'utf8.data',
+                        description: 'Return invalid UTF-8 bytes.',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['raw' => "bad-\xB1\x31-utf8"]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'utf8.fail',
+                        description: 'Throw CoreException with invalid UTF-8 bytes.',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    throw new CoreException("boom-\xB1\x31-utf8");
+                }
+            },
+        ]);
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $server = new McpServer($registry, $bus);
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        $ok = $this->callTool($server, $actor, 1, 'utf8_data', []);
+        self::assertFalse($ok['isError']);
+        $okData = self::requireMap($ok['payload']['data']);
+        self::assertSame("bad-\u{FFFD}1-utf8", $okData['raw']);
+
+        $err = $this->callTool($server, $actor, 2, 'utf8_fail', []);
+        self::assertTrue($err['isError']);
+        self::assertSame('operation_failed', $err['payload']['error']);
+        self::assertSame("boom-\u{FFFD}1-utf8", $err['payload']['message']);
     }
 
     /**

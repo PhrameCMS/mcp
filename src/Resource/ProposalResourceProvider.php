@@ -6,6 +6,7 @@ namespace PhrameCms\Mcp\Resource;
 
 use InvalidArgumentException;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -24,6 +25,8 @@ final readonly class ProposalResourceProvider implements McpResourceProviderInte
     public const int MIN_LIMIT = 1;
     public const int MAX_LIMIT = 200;
     public const int DEFAULT_LIMIT = 25;
+
+    private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
 
     public function __construct(
         private OperationRegistry $operationRegistry,
@@ -50,14 +53,20 @@ final readonly class ProposalResourceProvider implements McpResourceProviderInte
         if ($this->policyEnforcer !== null) {
             $metadata = $this->operationRegistry->get('proposal.list')->metadata();
 
-            try {
-                $this->policyEnforcer->assertAllowed(
-                    $actor,
-                    $metadata->name,
-                    $metadata->requiredPermissions,
-                );
-            } catch (AuthorizationException) {
-                return [];
+            if ($this->policyEnforcer instanceof OperationVisibilityEnforcerInterface) {
+                if (!$this->policyEnforcer->canDiscover($actor, $metadata)) {
+                    return [];
+                }
+            } else {
+                try {
+                    $this->policyEnforcer->assertAllowed(
+                        $actor,
+                        $metadata->name,
+                        $metadata->requiredPermissions,
+                    );
+                } catch (AuthorizationException) {
+                    return [];
+                }
             }
         }
 
@@ -104,7 +113,7 @@ final readonly class ProposalResourceProvider implements McpResourceProviderInte
         return new ResourceContent(
             uri: $uri,
             mimeType: 'application/json',
-            text: json_encode($result->data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            text: json_encode($result->data, self::JSON_ENCODE_FLAGS),
         );
     }
 

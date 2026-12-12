@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace PhrameCms\Mcp\Tests\Resource;
 
+use LogicException;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\CoreException;
@@ -318,6 +320,89 @@ final class EntityResourceProviderTest extends TestCase
 
         $this->expectException(AuthorizationException::class);
         $provider->read('phrame://content/node/article/ent-1', $this->createActor());
+    }
+
+    public function testListResourcesPrefersCanDiscoverWhenPolicyEnforcerSupportsVisibility(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'entity.schema',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: ['schemas' => []]),
+                ['schema.read'],
+            ),
+        ]);
+        $bus = $this->createBus($registry);
+        $actor = $this->createActor();
+
+        $createVisibilityEnforcer = static fn(bool $allow): OperationVisibilityEnforcerInterface => new class ($allow) implements OperationVisibilityEnforcerInterface {
+            public int $canDiscoverCalls = 0;
+
+            public function __construct(private readonly bool $allow) {}
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->canDiscoverCalls++;
+
+                return $this->allow && $metadata->name === 'entity.schema';
+            }
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                throw new LogicException('assertAllowed() must not be called when canDiscover() is available.');
+            }
+        };
+
+        $denying = $createVisibilityEnforcer(false);
+        $deniedProvider = new EntityResourceProvider($registry, $bus, $denying);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertSame(1, $denying->canDiscoverCalls);
+
+        $allowing = $createVisibilityEnforcer(true);
+        $allowedProvider = new EntityResourceProvider($registry, $bus, $allowing);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(EntityResourceProvider::SCHEMA_URI, $resources[0]->uri);
+        self::assertSame(1, $allowing->canDiscoverCalls);
+    }
+
+    public function testReadSubstitutesInvalidUtf8BytesInSchemaAndContentPayloads(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'entity.schema',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: ['label' => "schema-\xB1\x31"]),
+            ),
+            $this->createOperation(
+                'entity.get',
+                ['type' => 'object', 'required' => ['id'], 'properties' => ['id' => ['type' => 'string']]],
+                static fn(): OperationResult => new OperationResult(data: [
+                    'entity' => [
+                        'id' => 'ent-utf8',
+                        'entityType' => 'node',
+                        'bundle' => 'article',
+                        'fields' => ['title' => "title-\xB1\x31"],
+                    ],
+                ]),
+            ),
+        ]);
+
+        $provider = new EntityResourceProvider($registry, $this->createBus($registry));
+        $actor = $this->createActor();
+
+        $schemaContent = $provider->read(EntityResourceProvider::SCHEMA_URI, $actor);
+        self::assertSame(['label' => "schema-\u{FFFD}1"], json_decode($schemaContent->text, true, 512, JSON_THROW_ON_ERROR));
+
+        $entityContent = $provider->read('phrame://content/node/article/ent-utf8', $actor);
+        $decodedEntity = json_decode($entityContent->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decodedEntity);
+        self::assertIsArray($decodedEntity['fields']);
+        self::assertSame("title-\u{FFFD}1", $decodedEntity['fields']['title']);
     }
 
     private function createBus(

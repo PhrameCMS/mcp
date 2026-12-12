@@ -39,10 +39,10 @@ final readonly class McpModule implements ModuleInterface
      */
     public function __construct(
         private string $serverName = 'phramecms-mcp',
-        private string $serverVersion = '0.1.0',
+        private string $serverVersion = McpServer::DEFAULT_SERVER_VERSION,
         private string $protocolVersion = '2025-03-26',
         private string $httpPath = self::DEFAULT_HTTP_PATH,
-        private int $auditDefaultLimit = 50,
+        private int $auditDefaultLimit = AuditResourceProvider::DEFAULT_LIMIT,
         private int $proposalDefaultLimit = ProposalResourceProvider::DEFAULT_LIMIT,
         private ?string $instructions = McpServer::DEFAULT_INSTRUCTIONS,
         private array $allowedOrigins = [],

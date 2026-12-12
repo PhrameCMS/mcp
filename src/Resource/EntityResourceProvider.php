@@ -5,11 +5,10 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Resource;
 
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\CoreException;
-use PhrameCms\Core\Exception\OperationNotFoundException;
-use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
@@ -23,6 +22,8 @@ use PhrameCms\Mcp\Protocol\ResourceDefinition;
 final readonly class EntityResourceProvider implements McpResourceProviderInterface
 {
     public const string SCHEMA_URI = 'phrame://schema/entities';
+
+    private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
 
     public function __construct(
         private OperationRegistry $operationRegistry,
@@ -39,14 +40,20 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
         if ($this->policyEnforcer !== null) {
             $metadata = $this->operationRegistry->get('entity.schema')->metadata();
 
-            try {
-                $this->policyEnforcer->assertAllowed(
-                    $actor,
-                    $metadata->name,
-                    $metadata->requiredPermissions,
-                );
-            } catch (AuthorizationException) {
-                return [];
+            if ($this->policyEnforcer instanceof OperationVisibilityEnforcerInterface) {
+                if (!$this->policyEnforcer->canDiscover($actor, $metadata)) {
+                    return [];
+                }
+            } else {
+                try {
+                    $this->policyEnforcer->assertAllowed(
+                        $actor,
+                        $metadata->name,
+                        $metadata->requiredPermissions,
+                    );
+                } catch (AuthorizationException) {
+                    return [];
+                }
             }
         }
 
@@ -77,7 +84,7 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
             return new ResourceContent(
                 uri: $uri,
                 mimeType: 'application/json',
-                text: json_encode($result->data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+                text: json_encode($result->data, self::JSON_ENCODE_FLAGS),
             );
         }
 
@@ -92,8 +99,6 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
                 input: ['id' => $parsed['id']],
                 context: $this->createContext($actor),
             ));
-        } catch (AuthorizationException|ValidationException|OperationNotFoundException $e) {
-            throw $e;
         } catch (CoreException $e) {
             if ($e instanceof EntityNotFoundException) {
                 throw ResourceNotFoundException::forUri($uri, previous: $e);
@@ -114,7 +119,7 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
         return new ResourceContent(
             uri: $uri,
             mimeType: 'application/json',
-            text: json_encode($entity, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            text: json_encode($entity, self::JSON_ENCODE_FLAGS),
         );
     }
 
