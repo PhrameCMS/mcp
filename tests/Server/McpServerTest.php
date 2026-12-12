@@ -428,6 +428,8 @@ final class McpServerTest extends TestCase
         ]);
         self::assertTrue($deniedTool['isError']);
         self::assertSame('authorization_denied', $deniedTool['payload']['error']);
+        self::assertIsString($deniedTool['payload']['message']);
+        self::assertStringContainsString('entity_type.create', $deniedTool['payload']['message']);
         self::assertSame('entity_type.create', $deniedTool['payload']['operation']);
         self::assertSame('agent-readonly', $deniedTool['payload']['actor_id']);
         self::assertSame(['schema.modify'], $deniedTool['payload']['required_permissions']);
@@ -510,6 +512,8 @@ final class McpServerTest extends TestCase
         ]);
         self::assertTrue($missingEntity['isError']);
         self::assertSame('operation_failed', $missingEntity['payload']['error']);
+        self::assertIsString($missingEntity['payload']['message']);
+        self::assertStringContainsString('missing-id', $missingEntity['payload']['message']);
         self::assertSame('entity.get', $missingEntity['payload']['operation']);
         self::assertIsString($missingEntity['payload']['exception']);
     }
@@ -770,6 +774,7 @@ final class McpServerTest extends TestCase
         self::assertInstanceOf(JsonRpcError::class, $coreErr->error);
         self::assertSame(JsonRpcError::INTERNAL_ERROR, $coreErr->error->code);
         self::assertSame('Core read failure', $coreErr->error->message);
+        self::assertSame(['uri' => 'phrame://test/core'], $coreErr->error->data);
 
         $runtimeErr = $server->handle(
             JsonRpcRequest::fromArray([
@@ -3011,6 +3016,63 @@ final class McpServerTest extends TestCase
         self::assertTrue($err['isError']);
         self::assertSame('operation_failed', $err['payload']['error']);
         self::assertSame("boom-\u{FFFD}1-utf8", $err['payload']['message']);
+    }
+
+    public function testResourcesReadUsesFirstMatchingProviderPrecedence(): void
+    {
+        $registry = new OperationRegistry();
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+
+        $secondProvider = new class implements McpResourceProviderInterface {
+            public bool $readCalled = false;
+
+            public function listResources(ActorInterface $actor): array
+            {
+                return [];
+            }
+
+            public function supports(string $uri): bool
+            {
+                return $uri === 'phrame://shared/item';
+            }
+
+            public function read(string $uri, ActorInterface $actor): ResourceContent
+            {
+                $this->readCalled = true;
+
+                return new ResourceContent($uri, 'application/json', '{"provider":"second"}');
+            }
+        };
+
+        $firstProvider = new class implements McpResourceProviderInterface {
+            public function listResources(ActorInterface $actor): array
+            {
+                return [];
+            }
+
+            public function supports(string $uri): bool
+            {
+                return $uri === 'phrame://shared/item';
+            }
+
+            public function read(string $uri, ActorInterface $actor): ResourceContent
+            {
+                return new ResourceContent($uri, 'application/json', '{"provider":"first"}');
+            }
+        };
+
+        $server = new McpServer($registry, $bus, [$firstProvider, $secondProvider]);
+        $actor = new AuthenticatedActor('agent-admin', ActorType::Agent, ['*']);
+
+        $payload = $this->readResource($server, $actor, 1, 'phrame://shared/item');
+
+        self::assertSame(['provider' => 'first'], $payload);
+        self::assertFalse($secondProvider->readCalled);
     }
 
     /**
