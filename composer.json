@@ -6,7 +6,7 @@
     "require": {
         "php": "^8.5",
         "composer-runtime-api": "^2.0",
-        "phramecms/core": "^0.2",
+        "phramecms/core": "^0.3",
         "psr/container": "^2.0",
         "psr/http-factory": "^1.0",
         "psr/http-message": "^2.0",
@@ -16,11 +16,11 @@
         "friendsofphp/php-cs-fixer": "^3.95",
         "infection/infection": "^0.35.12",
         "nyholm/psr7": "^1.8",
-        "phramecms/config": "^0.2",
-        "phramecms/database": "^0.2",
-        "phramecms/entity": "^0.2",
-        "phramecms/routing": "^0.2",
-        "phramecms/user": "^0.2",
+        "phramecms/config": "^0.3",
+        "phramecms/database": "^0.3",
+        "phramecms/entity": "^0.3",
+        "phramecms/routing": "^0.3",
+        "phramecms/user": "^0.3",
         "phpstan/phpstan": "^2.1",
         "phpunit/phpunit": "^13.0",
         "spaze/phpstan-disallowed-calls": "^4.15"
@@ -44,7 +44,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.2.x-dev"
+            "dev-main": "0.3.x-dev"
         }
     },
     "config": {
