@@ -6,6 +6,7 @@ namespace PhrameCms\Mcp\Resource;
 
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -22,6 +23,7 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
 {
     public const string SCHEMA_URI = 'phrame://schema/config';
     private const string CONFIG_URI_PREFIX = 'phrame://config/';
+    private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
 
     /** @var list<ConfigSchemaProviderInterface> */
     private array $schemaProviders;
@@ -53,14 +55,20 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
         if ($this->policyEnforcer !== null) {
             $metadata = $this->operationRegistry->get('config.list')->metadata();
 
-            try {
-                $this->policyEnforcer->assertAllowed(
-                    $actor,
-                    $metadata->name,
-                    $metadata->requiredPermissions,
-                );
-            } catch (AuthorizationException) {
-                return [];
+            if ($this->policyEnforcer instanceof OperationVisibilityEnforcerInterface) {
+                if (!$this->policyEnforcer->canDiscover($actor, $metadata)) {
+                    return [];
+                }
+            } else {
+                try {
+                    $this->policyEnforcer->assertAllowed(
+                        $actor,
+                        $metadata->name,
+                        $metadata->requiredPermissions,
+                    );
+                } catch (AuthorizationException) {
+                    return [];
+                }
             }
         }
 
@@ -102,7 +110,7 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
             return new ResourceContent(
                 uri: $uri,
                 mimeType: 'application/json',
-                text: json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+                text: json_encode($payload, self::JSON_ENCODE_FLAGS),
             );
         }
 
@@ -124,7 +132,7 @@ final readonly class ConfigResourceProvider implements McpResourceProviderInterf
         return new ResourceContent(
             uri: $uri,
             mimeType: 'application/json',
-            text: json_encode($result->data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            text: json_encode($result->data, self::JSON_ENCODE_FLAGS),
         );
     }
 

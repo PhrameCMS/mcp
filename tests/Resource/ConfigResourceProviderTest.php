@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace PhrameCms\Mcp\Tests\Resource;
 
+use LogicException;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -280,6 +282,88 @@ final class ConfigResourceProviderTest extends TestCase
         self::assertSame('config.list', $allowingEnforcer->calls[0]['operation']);
         self::assertSame(['config.read'], $allowingEnforcer->calls[0]['requiredPermissions']);
         self::assertSame([], $auditLogger->all());
+    }
+
+    public function testListResourcesPrefersCanDiscoverWhenPolicyEnforcerSupportsVisibility(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'config.list',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: ['names' => [], 'count' => 0]),
+                ['config.read'],
+            ),
+        ]);
+        $bus = $this->createBus($registry);
+        $actor = $this->createActor();
+
+        $createVisibilityEnforcer = static fn(bool $allow): OperationVisibilityEnforcerInterface => new class ($allow) implements OperationVisibilityEnforcerInterface {
+            public int $canDiscoverCalls = 0;
+
+            public function __construct(private readonly bool $allow) {}
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->canDiscoverCalls++;
+
+                return $this->allow && $metadata->name === 'config.list';
+            }
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                throw new LogicException('assertAllowed() must not be called when canDiscover() is available.');
+            }
+        };
+
+        $denying = $createVisibilityEnforcer(false);
+        $deniedProvider = new ConfigResourceProvider($registry, $bus, [], $denying);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertSame(1, $denying->canDiscoverCalls);
+
+        $allowing = $createVisibilityEnforcer(true);
+        $allowedProvider = new ConfigResourceProvider($registry, $bus, [], $allowing);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(1, $resources);
+        self::assertSame(ConfigResourceProvider::SCHEMA_URI, $resources[0]->uri);
+        self::assertSame(1, $allowing->canDiscoverCalls);
+    }
+
+    public function testReadSubstitutesInvalidUtf8BytesInSchemaAndConfigPayloads(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createOperation(
+                'config.list',
+                ['type' => 'object', 'additionalProperties' => false],
+                static fn(): OperationResult => new OperationResult(data: ['names' => ["bad.\xB1\x31"], 'count' => 1]),
+            ),
+            $this->createOperation(
+                'config.get',
+                ['type' => 'object', 'required' => ['name'], 'properties' => ['name' => ['type' => 'string']]],
+                static fn(): OperationResult => new OperationResult(data: [
+                    'name' => 'system.site',
+                    'exists' => true,
+                    'data' => ['site_name' => "site-\xB1\x31"],
+                ]),
+            ),
+        ]);
+
+        $provider = new ConfigResourceProvider($registry, $this->createBus($registry));
+        $actor = $this->createActor();
+
+        $schemaContent = $provider->read(ConfigResourceProvider::SCHEMA_URI, $actor);
+        $decodedSchema = json_decode($schemaContent->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decodedSchema);
+        self::assertSame(["bad.\u{FFFD}1"], $decodedSchema['names']);
+
+        $configContent = $provider->read('phrame://config/system.site', $actor);
+        $decodedConfig = json_decode($configContent->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decodedConfig);
+        self::assertIsArray($decodedConfig['data']);
+        self::assertSame("site-\u{FFFD}1", $decodedConfig['data']['site_name']);
     }
 
     private function createBus(OperationRegistry $registry): OperationBus

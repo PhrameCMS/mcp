@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Tests\Resource;
 
 use InvalidArgumentException;
+use LogicException;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Exception\OperationNotFoundException;
@@ -336,6 +338,86 @@ final class ProposalResourceProviderTest extends TestCase
         self::assertSame($actor, $allowingEnforcer->calls[0]['actor']);
         self::assertSame('proposal.list', $allowingEnforcer->calls[0]['operation']);
         self::assertSame(['proposal.read'], $allowingEnforcer->calls[0]['requiredPermissions']);
+    }
+
+    public function testListResourcesPrefersCanDiscoverWhenPolicyEnforcerSupportsVisibility(): void
+    {
+        $registry = new OperationRegistry([
+            $this->createSimpleProposalListOperation(),
+        ]);
+        $bus = $this->createBus($registry);
+        $actor = $this->createActor(['proposal.read']);
+
+        $createVisibilityEnforcer = static fn(bool $allow): OperationVisibilityEnforcerInterface => new class ($allow) implements OperationVisibilityEnforcerInterface {
+            public int $canDiscoverCalls = 0;
+
+            public function __construct(private readonly bool $allow) {}
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $this->canDiscoverCalls++;
+
+                return $this->allow && $metadata->name === 'proposal.list';
+            }
+
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                throw new LogicException('assertAllowed() must not be called when canDiscover() is available.');
+            }
+        };
+
+        $denying = $createVisibilityEnforcer(false);
+        $deniedProvider = new ProposalResourceProvider($registry, $bus, ProposalResourceProvider::DEFAULT_LIMIT, $denying);
+        self::assertSame([], $deniedProvider->listResources($actor));
+        self::assertSame(1, $denying->canDiscoverCalls);
+
+        $allowing = $createVisibilityEnforcer(true);
+        $allowedProvider = new ProposalResourceProvider($registry, $bus, ProposalResourceProvider::DEFAULT_LIMIT, $allowing);
+        $resources = $allowedProvider->listResources($actor);
+        self::assertCount(2, $resources);
+        self::assertSame(
+            [ProposalResourceProvider::PENDING_URI, ProposalResourceProvider::RECENT_URI],
+            [$resources[0]->uri, $resources[1]->uri],
+        );
+        self::assertSame(1, $allowing->canDiscoverCalls);
+    }
+
+    public function testReadSubstitutesInvalidUtf8BytesInProposalPayload(): void
+    {
+        $registry = new OperationRegistry([
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'proposal.list',
+                        description: 'List change proposals.',
+                        inputSchema: ['type' => 'object'],
+                        outputSchema: ['type' => 'object'],
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: [
+                        'items' => [['reviewNote' => "note-\xB1\x31"]],
+                        'total' => 1,
+                        'limit' => $input['limit'],
+                    ]);
+                }
+            },
+        ]);
+
+        $provider = new ProposalResourceProvider($registry, $this->createBus($registry));
+        $content = $provider->read(ProposalResourceProvider::RECENT_URI, $this->createActor());
+        $decoded = json_decode($content->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertIsArray($decoded['items']);
+        self::assertIsArray($decoded['items'][0]);
+        self::assertSame("note-\u{FFFD}1", $decoded['items'][0]['reviewNote']);
     }
 
     private function createSimpleProposalListOperation(): OperationInterface

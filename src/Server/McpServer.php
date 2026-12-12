@@ -29,8 +29,10 @@ use Throwable;
 
 final readonly class McpServer implements McpServerInterface
 {
+    public const string DEFAULT_SERVER_VERSION = '0.2.0';
     public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth_whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config_list and content schemas via entity_schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries.';
 
+    private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
     private const int MAX_TOOL_NAME_LENGTH = 64;
     private const int RESOURCE_NOT_FOUND_CODE = -32002;
     private const int AUTHORIZATION_ERROR_CODE = -32003;
@@ -63,7 +65,7 @@ final readonly class McpServer implements McpServerInterface
         private OperationBus $operationBus,
         iterable $resourceProviders = [],
         private string $serverName = 'phramecms-mcp',
-        private string $serverVersion = '0.1.0',
+        private string $serverVersion = self::DEFAULT_SERVER_VERSION,
         private string $protocolVersion = '2025-03-26',
         private ?PolicyEnforcerInterface $policyEnforcer = null,
         private ?string $instructions = self::DEFAULT_INSTRUCTIONS,
@@ -186,13 +188,13 @@ final readonly class McpServer implements McpServerInterface
             ];
         }
 
-        if ($metadata->supportsDryRun) {
+        if ($metadata->mutatesState || $metadata->supportsDryRun) {
             /** @var array<string, mixed> $properties */
             $properties = isset($inputSchema['properties']) && is_array($inputSchema['properties'])
                 ? $inputSchema['properties']
                 : [];
 
-            if (!isset($properties['dry_run'])) {
+            if ($metadata->supportsDryRun && !isset($properties['dry_run'])) {
                 $properties['dry_run'] = [
                     'type' => 'boolean',
                     'description' => 'When true, validate and preview changes without persisting.',
@@ -725,7 +727,7 @@ final readonly class McpServer implements McpServerInterface
             'content' => [
                 [
                     'type' => 'text',
-                    'text' => json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+                    'text' => json_encode($payload, self::JSON_ENCODE_FLAGS),
                 ],
             ],
             'isError' => $isError,
