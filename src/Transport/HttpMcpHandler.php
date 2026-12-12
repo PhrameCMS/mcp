@@ -15,6 +15,7 @@ use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Message\StreamFactoryInterface;
+use Psr\Http\Message\StreamInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use Throwable;
 
@@ -23,24 +24,96 @@ final readonly class HttpMcpHandler implements RequestHandlerInterface
     public const string ACTOR_ATTRIBUTE = 'phrame.actor';
     public const string JSON_CONTENT_TYPE = 'application/json';
     public const string PROBLEM_CONTENT_TYPE = 'application/problem+json';
+    public const string CACHE_CONTROL = 'private, no-store';
     public const string UNAUTHORIZED_TYPE = 'https://phramecms.dev/problems/unauthorized';
+    public const string FORBIDDEN_TYPE = 'https://phramecms.dev/problems/forbidden';
+    public const string CONTENT_TOO_LARGE_TYPE = 'https://phramecms.dev/problems/content-too-large';
+    public const string UNSUPPORTED_MEDIA_TYPE = 'https://phramecms.dev/problems/unsupported-media-type';
+    public const int DEFAULT_MAX_BODY_BYTES = 1_048_576;
 
     private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
 
+    /** @var list<string> */
+    private array $allowedOrigins;
+
+    /**
+     * @param list<string> $allowedOrigins
+     */
     public function __construct(
         private McpServerInterface $server,
         private ResponseFactoryInterface $responseFactory,
         private StreamFactoryInterface $streamFactory,
-    ) {}
+        array $allowedOrigins = [],
+        private int $maxBodyBytes = self::DEFAULT_MAX_BODY_BYTES,
+    ) {
+        if ($maxBodyBytes < 1) {
+            throw new InvalidArgumentException(sprintf(
+                'HttpMcpHandler maxBodyBytes must be at least 1, got %d.',
+                $maxBodyBytes,
+            ));
+        }
+
+        $normalizedOrigins = [];
+        foreach ($allowedOrigins as $origin) {
+            $normalized = self::normalizeOrigin($origin);
+            if ($normalized === null) {
+                throw new InvalidArgumentException(sprintf(
+                    'Invalid allowed origin "%s". Expected "scheme://host[:port]".',
+                    $origin,
+                ));
+            }
+
+            $normalizedOrigins[] = $normalized;
+        }
+
+        $this->allowedOrigins = $normalizedOrigins;
+    }
 
     public function handle(ServerRequestInterface $request): ResponseInterface
     {
         $actor = $request->getAttribute(self::ACTOR_ATTRIBUTE);
         if (!$actor instanceof ActorInterface) {
-            return $this->unauthorizedResponse($request);
+            return $this->problemResponse(
+                request: $request,
+                status: 401,
+                type: self::UNAUTHORIZED_TYPE,
+                title: 'Unauthorized',
+                detail: 'Authentication required.',
+                headers: ['WWW-Authenticate' => 'Bearer'],
+            );
         }
 
-        $rawBody = (string) $request->getBody();
+        if ($request->hasHeader('Origin') && !$this->isAllowedOrigin($request)) {
+            return $this->problemResponse(
+                request: $request,
+                status: 403,
+                type: self::FORBIDDEN_TYPE,
+                title: 'Forbidden',
+                detail: 'Origin not allowed.',
+            );
+        }
+
+        if (!self::hasValidJsonContentType($request)) {
+            return $this->problemResponse(
+                request: $request,
+                status: 415,
+                type: self::UNSUPPORTED_MEDIA_TYPE,
+                title: 'Unsupported Media Type',
+                detail: 'Content-Type must be application/json.',
+            );
+        }
+
+        $rawBody = $this->readBoundedBody($request->getBody());
+        if ($rawBody === null) {
+            return $this->problemResponse(
+                request: $request,
+                status: 413,
+                type: self::CONTENT_TOO_LARGE_TYPE,
+                title: 'Content Too Large',
+                detail: sprintf('Request body exceeds maximum allowed size of %d bytes.', $this->maxBodyBytes),
+            );
+        }
+
         if (trim($rawBody) === '') {
             return $this->jsonRpcResponse(
                 400,
@@ -92,7 +165,7 @@ final readonly class HttpMcpHandler implements RequestHandlerInterface
             $rpcResponse = $this->server->handle($rpcRequest, $actor);
         } catch (Throwable) {
             if ($rpcRequest->isNotification()) {
-                return $this->responseFactory->createResponse(202);
+                return $this->acceptedResponse();
             }
 
             return $this->jsonRpcResponse(
@@ -105,10 +178,17 @@ final readonly class HttpMcpHandler implements RequestHandlerInterface
         }
 
         if ($rpcResponse === null) {
-            return $this->responseFactory->createResponse(202);
+            return $this->acceptedResponse();
         }
 
         return $this->jsonRpcResponse(200, $rpcResponse);
+    }
+
+    private function acceptedResponse(): ResponseInterface
+    {
+        return $this->responseFactory
+            ->createResponse(202)
+            ->withHeader('Cache-Control', self::CACHE_CONTROL);
     }
 
     private function jsonRpcResponse(int $status, JsonRpcResponse $response): ResponseInterface
@@ -118,16 +198,26 @@ final readonly class HttpMcpHandler implements RequestHandlerInterface
         return $this->responseFactory
             ->createResponse($status)
             ->withHeader('Content-Type', self::JSON_CONTENT_TYPE)
+            ->withHeader('Cache-Control', self::CACHE_CONTROL)
             ->withBody($this->streamFactory->createStream($payload));
     }
 
-    private function unauthorizedResponse(ServerRequestInterface $request): ResponseInterface
-    {
+    /**
+     * @param array<string, string> $headers
+     */
+    private function problemResponse(
+        ServerRequestInterface $request,
+        int $status,
+        string $type,
+        string $title,
+        string $detail,
+        array $headers = [],
+    ): ResponseInterface {
         $problem = [
-            'type' => self::UNAUTHORIZED_TYPE,
-            'title' => 'Unauthorized',
-            'status' => 401,
-            'detail' => 'Authentication required.',
+            'type' => $type,
+            'title' => $title,
+            'status' => $status,
+            'detail' => $detail,
         ];
 
         $path = $request->getUri()->getPath();
@@ -137,10 +227,136 @@ final readonly class HttpMcpHandler implements RequestHandlerInterface
 
         $payload = json_encode($problem, self::JSON_ENCODE_FLAGS);
 
-        return $this->responseFactory
-            ->createResponse(401)
+        $response = $this->responseFactory
+            ->createResponse($status)
             ->withHeader('Content-Type', self::PROBLEM_CONTENT_TYPE)
-            ->withHeader('WWW-Authenticate', 'Bearer')
-            ->withBody($this->streamFactory->createStream($payload));
+            ->withHeader('Cache-Control', self::CACHE_CONTROL);
+
+        foreach ($headers as $name => $value) {
+            $response = $response->withHeader($name, $value);
+        }
+
+        return $response->withBody($this->streamFactory->createStream($payload));
+    }
+
+    private function isAllowedOrigin(ServerRequestInterface $request): bool
+    {
+        $origins = $request->getHeader('Origin');
+        if (count($origins) !== 1) {
+            return false;
+        }
+
+        $normalized = self::normalizeOrigin($origins[0]);
+        if ($normalized === null) {
+            return false;
+        }
+
+        $requestOrigin = self::requestOrigin($request);
+        if ($requestOrigin !== null && $normalized === $requestOrigin) {
+            return true;
+        }
+
+        return in_array($normalized, $this->allowedOrigins, true);
+    }
+
+    private static function hasValidJsonContentType(ServerRequestInterface $request): bool
+    {
+        $contentTypes = $request->getHeader('Content-Type');
+        if (count($contentTypes) !== 1) {
+            return false;
+        }
+
+        $mediaType = strtolower(trim(explode(';', $contentTypes[0], 2)[0]));
+
+        return $mediaType === self::JSON_CONTENT_TYPE;
+    }
+
+    private function readBoundedBody(StreamInterface $body): ?string
+    {
+        $size = $body->getSize();
+        if ($size !== null && $size > $this->maxBodyBytes) {
+            return null;
+        }
+
+        if ($body->isSeekable()) {
+            $body->rewind();
+        }
+
+        $buffer = '';
+
+        while (!$body->eof()) {
+            $chunk = $body->read(($this->maxBodyBytes + 1) - strlen($buffer));
+            if ($chunk === '') {
+                break;
+            }
+
+            $buffer .= $chunk;
+            if (strlen($buffer) > $this->maxBodyBytes) {
+                return null;
+            }
+        }
+
+        return $buffer;
+    }
+
+    private static function requestOrigin(ServerRequestInterface $request): ?string
+    {
+        $uri = $request->getUri();
+        $scheme = $uri->getScheme();
+        $host = $uri->getHost();
+
+        if ($scheme === '' || $host === '') {
+            return null;
+        }
+
+        return self::formatOrigin($scheme, $host, $uri->getPort());
+    }
+
+    private static function normalizeOrigin(string $origin): ?string
+    {
+        $trimmed = trim($origin);
+        if ($trimmed === '' || preg_match('/\s/', $trimmed) === 1) {
+            return null;
+        }
+
+        $parts = parse_url($trimmed);
+        if (!is_array($parts)) {
+            return null;
+        }
+
+        $scheme = $parts['scheme'] ?? '';
+        $host = $parts['host'] ?? '';
+        if ($scheme === '' || $host === '') {
+            return null;
+        }
+
+        if (
+            isset($parts['user'])
+            || isset($parts['pass'])
+            || isset($parts['path'])
+            || isset($parts['query'])
+            || isset($parts['fragment'])
+        ) {
+            return null;
+        }
+
+        return self::formatOrigin($scheme, $host, $parts['port'] ?? null);
+    }
+
+    private static function formatOrigin(string $scheme, string $host, ?int $port): string
+    {
+        $normalizedScheme = strtolower($scheme);
+        $normalizedHost = strtolower($host);
+
+        if (
+            ($normalizedScheme === 'http' && $port === 80)
+            || ($normalizedScheme === 'https' && $port === 443)
+        ) {
+            $port = null;
+        }
+
+        return $port !== null
+            ? sprintf('%s://%s:%d', $normalizedScheme, $normalizedHost, $port)
+            : sprintf('%s://%s', $normalizedScheme, $normalizedHost);
     }
 }
