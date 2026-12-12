@@ -5,12 +5,19 @@
     "license": "MIT",
     "require": {
         "php": "^8.5",
-        "phramecms/core": "^0.2"
+        "composer-runtime-api": "^2.0",
+        "phramecms/core": "^0.2",
+        "psr/container": "^2.0",
+        "psr/http-factory": "^1.0",
+        "psr/http-message": "^2.0",
+        "psr/http-server-handler": "^1.0"
     },
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
         "infection/infection": "^0.35.12",
+        "nyholm/psr7": "^1.8",
         "phramecms/config": "^0.2",
+        "phramecms/database": "^0.2",
         "phramecms/entity": "^0.2",
         "phramecms/routing": "^0.2",
         "phramecms/user": "^0.2",
@@ -21,6 +28,7 @@
     "suggest": {
         "phramecms/config": "Enables configuration schema and active config MCP resources",
         "phramecms/entity": "Enables entity schema and content MCP resources",
+        "phramecms/proposal": "Enables pending and recent proposal MCP resources",
         "phramecms/routing": "Enables Streamable HTTP /mcp transport integration",
         "phramecms/user": "Enables scoped AI Agent Bearer Token authentication and RBAC enforcement"
     },
