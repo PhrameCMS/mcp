@@ -54,8 +54,8 @@ final readonly class JsonRpcRequest
         $id = null;
         if (array_key_exists('id', $data)) {
             $rawId = $data['id'];
-            if ($rawId !== null && !is_int($rawId) && !is_string($rawId)) {
-                throw new InvalidArgumentException('JSON-RPC id must be a string, integer, or null.');
+            if (!is_int($rawId) && !is_string($rawId)) {
+                throw new InvalidArgumentException('JSON-RPC id must be a string or integer when provided.');
             }
             $id = $rawId;
         }

@@ -259,6 +259,24 @@ final class HttpMcpHandlerTest extends TestCase
         self::assertNull($badIdBody['id']);
         self::assertIsArray($badIdBody['error']);
         self::assertSame(JsonRpcError::INVALID_REQUEST, $badIdBody['error']['code']);
+
+        // 5. Explicit "id": null -> 400 / -32600 per MCP 2025-03-26 (not treated as notification)
+        $nullIdRequest = $factory
+            ->createServerRequest('POST', '/mcp')
+            ->withHeader('Content-Type', 'application/json')
+            ->withAttribute(HttpMcpHandler::ACTOR_ATTRIBUTE, $actor)
+            ->withBody($factory->createStream('{"jsonrpc":"2.0","id":null,"method":"ping"}'));
+
+        $nullIdResponse = $handler->handle($nullIdRequest);
+        self::assertSame(400, $nullIdResponse->getStatusCode());
+        self::assertSame(HttpMcpHandler::JSON_CONTENT_TYPE, $nullIdResponse->getHeaderLine('Content-Type'));
+        self::assertSame(HttpMcpHandler::CACHE_CONTROL, $nullIdResponse->getHeaderLine('Cache-Control'));
+        $nullIdBody = json_decode((string) $nullIdResponse->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($nullIdBody);
+        self::assertNull($nullIdBody['id']);
+        self::assertIsArray($nullIdBody['error']);
+        self::assertSame(JsonRpcError::INVALID_REQUEST, $nullIdBody['error']['code']);
+        self::assertSame('JSON-RPC id must be a string or integer when provided.', $nullIdBody['error']['message']);
     }
 
     public function testServerThrowableReturns500ForRequestAnd202ForNotification(): void

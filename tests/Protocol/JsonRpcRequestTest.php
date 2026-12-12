@@ -68,16 +68,16 @@ final class JsonRpcRequestTest extends TestCase
         ], $request->toArray());
     }
 
-    public function testFromArrayAcceptsExplicitNullId(): void
+    public function testFromArrayRejectsExplicitNullId(): void
     {
-        $request = JsonRpcRequest::fromArray([
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('JSON-RPC id must be a string or integer when provided.');
+
+        JsonRpcRequest::fromArray([
             'jsonrpc' => '2.0',
             'method' => 'ping',
             'id' => null,
         ]);
-
-        self::assertNull($request->id);
-        self::assertTrue($request->isNotification());
     }
 
     /**
@@ -106,6 +106,7 @@ final class JsonRpcRequestTest extends TestCase
         yield 'whitespace method' => [['jsonrpc' => '2.0', 'method' => '   ', 'id' => 1]];
         yield 'null params' => [['jsonrpc' => '2.0', 'method' => 'ping', 'params' => null, 'id' => 1]];
         yield 'scalar params' => [['jsonrpc' => '2.0', 'method' => 'ping', 'params' => 'invalid', 'id' => 1]];
+        yield 'null id' => [['jsonrpc' => '2.0', 'method' => 'ping', 'id' => null]];
         yield 'float id' => [['jsonrpc' => '2.0', 'method' => 'ping', 'id' => 1.5]];
         yield 'bool id' => [['jsonrpc' => '2.0', 'method' => 'ping', 'id' => true]];
         yield 'array id' => [['jsonrpc' => '2.0', 'method' => 'ping', 'id' => ['nested']]];
