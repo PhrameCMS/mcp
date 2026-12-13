@@ -7,6 +7,8 @@ namespace PhrameCms\Mcp;
 use Composer\InstalledVersions;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\LogContextStoreInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Contract\TaggedContainerInterface;
@@ -164,6 +166,8 @@ final readonly class McpModule implements ModuleInterface
                     protocolVersion: $protocolVersion,
                     policyEnforcer: self::resolveOptionalTypedService($container, PolicyEnforcerInterface::class),
                     instructions: $instructions,
+                    loggerFactory: self::resolveOptionalTypedService($container, LoggerChannelFactoryInterface::class),
+                    logContext: self::resolveOptionalTypedService($container, LogContextStoreInterface::class),
                 );
             },
         );
@@ -175,6 +179,8 @@ final readonly class McpModule implements ModuleInterface
             static fn(ContainerInterface $container): StdioTransport => new StdioTransport(
                 server: self::resolveTypedService($container, McpServerInterface::class),
                 maxLineBytes: $maxLineBytes,
+                loggerFactory: self::resolveOptionalTypedService($container, LoggerChannelFactoryInterface::class),
+                logContext: self::resolveOptionalTypedService($container, LogContextStoreInterface::class),
             ),
         );
 
@@ -193,6 +199,8 @@ final readonly class McpModule implements ModuleInterface
                     streamFactory: self::resolveTypedService($container, StreamFactoryInterface::class),
                     allowedOrigins: $allowedOrigins,
                     maxBodyBytes: $maxBodyBytes,
+                    loggerFactory: self::resolveOptionalTypedService($container, LoggerChannelFactoryInterface::class),
+                    logContext: self::resolveOptionalTypedService($container, LogContextStoreInterface::class),
                 ),
             );
 

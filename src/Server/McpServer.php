@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace PhrameCms\Mcp\Server;
 
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\LogContextStoreInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\AuthorizationException;
@@ -24,11 +26,13 @@ use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
 use PhrameCms\Mcp\Protocol\JsonRpcResponse;
 use PhrameCms\Mcp\Protocol\ToolDefinition;
+use Psr\Log\LoggerInterface;
 use stdClass;
 use Throwable;
 
 final readonly class McpServer implements McpServerInterface
 {
+    public const string LOG_CHANNEL = 'mcp';
     public const string DEFAULT_SERVER_VERSION = '0.2.0';
     public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth_whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config_list and content schemas via entity_schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries.';
 
@@ -69,6 +73,8 @@ final readonly class McpServer implements McpServerInterface
         private string $protocolVersion = '2025-03-26',
         private ?PolicyEnforcerInterface $policyEnforcer = null,
         private ?string $instructions = self::DEFAULT_INSTRUCTIONS,
+        private ?LoggerChannelFactoryInterface $loggerFactory = null,
+        private ?LogContextStoreInterface $logContext = null,
     ) {
         $providers = [];
         foreach ($resourceProviders as $provider) {
@@ -79,22 +85,33 @@ final readonly class McpServer implements McpServerInterface
 
     public function handle(JsonRpcRequest $request, ActorInterface $actor): ?JsonRpcResponse
     {
+        $correlationId = bin2hex(random_bytes(16));
+        $run = fn(): ?JsonRpcResponse => $this->dispatch($request, $actor, $correlationId);
+
+        if ($this->logContext === null) {
+            return $run();
+        }
+
+        return $this->logContext->with([
+            'transport' => 'mcp',
+            'correlation_id' => $correlationId,
+            'actor_id' => $actor->id(),
+            'actor_type' => $actor->type()->value,
+        ], $run);
+    }
+
+    private function dispatch(JsonRpcRequest $request, ActorInterface $actor, string $correlationId): ?JsonRpcResponse
+    {
         if ($request->isNotification()) {
             return null;
         }
 
         return match ($request->method) {
             'initialize' => $this->handleInitialize($request),
-            'notifications/initialized' => JsonRpcResponse::error(
-                $request->id,
-                new JsonRpcError(
-                    JsonRpcError::INVALID_REQUEST,
-                    'Method "notifications/initialized" is a notification and must not include an id.',
-                ),
-            ),
+            'notifications/initialized' => $this->handleInvalidNotification($request),
             'ping' => JsonRpcResponse::success($request->id, new stdClass()),
             'tools/list' => $this->handleToolsList($request, $actor),
-            'tools/call' => $this->handleToolsCall($request, $actor),
+            'tools/call' => $this->handleToolsCall($request, $actor, $correlationId),
             'resources/list' => $this->handleResourcesList($request, $actor),
             'resources/read' => $this->handleResourcesRead($request, $actor),
             default => JsonRpcResponse::error(
@@ -105,6 +122,25 @@ final readonly class McpServer implements McpServerInterface
                 ),
             ),
         };
+    }
+
+    private function handleInvalidNotification(JsonRpcRequest $request): JsonRpcResponse
+    {
+        $reason = 'Method "notifications/initialized" is a notification and must not include an id.';
+
+        $this->mcpLogger()?->warning('Rejected malformed JSON-RPC frame.', [
+            'error_code' => JsonRpcError::INVALID_REQUEST,
+            'method' => $request->method,
+            'reason' => $reason,
+        ]);
+
+        return JsonRpcResponse::error(
+            $request->id,
+            new JsonRpcError(
+                JsonRpcError::INVALID_REQUEST,
+                $reason,
+            ),
+        );
     }
 
     private function handleInitialize(JsonRpcRequest $request): JsonRpcResponse
@@ -437,7 +473,7 @@ final readonly class McpServer implements McpServerInterface
         return self::normalizeJsonSchema($value, $rewritePattern, $canonicalToTool);
     }
 
-    private function handleToolsCall(JsonRpcRequest $request, ActorInterface $actor): JsonRpcResponse
+    private function handleToolsCall(JsonRpcRequest $request, ActorInterface $actor, string $correlationId): JsonRpcResponse
     {
         $name = $request->params['name'] ?? null;
         if (!is_string($name) || trim($name) === '') {
@@ -507,7 +543,7 @@ final readonly class McpServer implements McpServerInterface
 
         $context = new ExecutionContext(
             actor: $actor,
-            correlationId: bin2hex(random_bytes(16)),
+            correlationId: $correlationId,
             dryRun: $dryRun,
             idempotencyKey: $idempotencyKey,
         );
@@ -602,7 +638,14 @@ final readonly class McpServer implements McpServerInterface
                 ],
                 isError: true,
             );
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            $this->mcpLogger()?->error('Unhandled exception during MCP tool call "{tool}".', [
+                'exception' => $e,
+                'method' => $request->method,
+                'tool' => $name,
+                'operation' => $operationName,
+            ]);
+
             return JsonRpcResponse::error(
                 $request->id,
                 new JsonRpcError(
@@ -699,6 +742,8 @@ final readonly class McpServer implements McpServerInterface
                 ),
             );
         } catch (CoreException $e) {
+            $this->logResourceError($request->method, $uri, $e);
+
             return JsonRpcResponse::error(
                 $request->id,
                 new JsonRpcError(
@@ -707,7 +752,9 @@ final readonly class McpServer implements McpServerInterface
                     ['uri' => $uri],
                 ),
             );
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            $this->logResourceError($request->method, $uri, $e);
+
             return JsonRpcResponse::error(
                 $request->id,
                 new JsonRpcError(
@@ -716,6 +763,20 @@ final readonly class McpServer implements McpServerInterface
                 ),
             );
         }
+    }
+
+    private function logResourceError(string $method, string $uri, Throwable $exception): void
+    {
+        $this->mcpLogger()?->error('Unhandled exception during MCP resource read "{uri}".', [
+            'exception' => $exception,
+            'method' => $method,
+            'uri' => $uri,
+        ]);
+    }
+
+    private function mcpLogger(): ?LoggerInterface
+    {
+        return $this->loggerFactory?->channel(self::LOG_CHANNEL);
     }
 
     /**

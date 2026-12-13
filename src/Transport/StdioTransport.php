@@ -7,16 +7,20 @@ namespace PhrameCms\Mcp\Transport;
 use InvalidArgumentException;
 use JsonException;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\LogContextStoreInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Mcp\Contract\McpServerInterface;
 use PhrameCms\Mcp\Exception\McpException;
 use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
 use PhrameCms\Mcp\Protocol\JsonRpcResponse;
+use PhrameCms\Mcp\Server\McpServer;
 use Throwable;
 
 final class StdioTransport
 {
+    public const string LOG_CHANNEL = McpServer::LOG_CHANNEL;
     public const int DEFAULT_MAX_LINE_BYTES = 1_048_576;
 
     private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
@@ -41,6 +45,8 @@ final class StdioTransport
         mixed $output = null,
         mixed $error = null,
         private readonly int $maxLineBytes = self::DEFAULT_MAX_LINE_BYTES,
+        private readonly ?LoggerChannelFactoryInterface $loggerFactory = null,
+        private readonly ?LogContextStoreInterface $logContext = null,
     ) {
         self::assertOptionalStream($input, 'input');
         self::assertOptionalStream($output, 'output');
@@ -69,6 +75,7 @@ final class StdioTransport
         while (($read = $this->readLine($input)) !== null) {
             if ($read['exceeded']) {
                 $message = sprintf('Request line exceeds maximum allowed size of %d bytes.', $this->maxLineBytes);
+                $this->logMalformedFrame($resolvedActor, JsonRpcError::INVALID_REQUEST, $message);
                 $this->writeError($error, $message);
                 $this->writeResponse(
                     $output,
@@ -160,7 +167,9 @@ final class StdioTransport
         try {
             $decoded = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
-            $this->writeError($error, sprintf('JSON parse error: %s', $e->getMessage()));
+            $reason = sprintf('JSON parse error: %s', $e->getMessage());
+            $this->logMalformedFrame($actor, JsonRpcError::PARSE_ERROR, $reason);
+            $this->writeError($error, $reason);
             $this->writeResponse(
                 $output,
                 JsonRpcResponse::error(
@@ -173,6 +182,7 @@ final class StdioTransport
         }
 
         if (!is_array($decoded) || array_is_list($decoded)) {
+            $this->logMalformedFrame($actor, JsonRpcError::INVALID_REQUEST, 'Invalid JSON-RPC request object.');
             $this->writeError($error, 'Invalid JSON-RPC request: expected JSON object.');
             $this->writeResponse(
                 $output,
@@ -191,6 +201,7 @@ final class StdioTransport
         try {
             $request = JsonRpcRequest::fromArray($decoded);
         } catch (InvalidArgumentException $e) {
+            $this->logMalformedFrame($actor, JsonRpcError::INVALID_REQUEST, $e->getMessage());
             $this->writeError($error, sprintf('Invalid JSON-RPC request: %s', $e->getMessage()));
             $this->writeResponse(
                 $output,
@@ -206,6 +217,7 @@ final class StdioTransport
         try {
             $response = $this->server->handle($request, $actor);
         } catch (Throwable $e) {
+            $this->logUnhandledError($actor, $request->method, $e);
             $this->writeError($error, sprintf('Unhandled server error: %s', $e->getMessage()));
 
             if (!$request->isNotification()) {
@@ -224,6 +236,54 @@ final class StdioTransport
         if ($response !== null) {
             $this->writeResponse($output, $response);
         }
+    }
+
+    private function logMalformedFrame(ActorInterface $actor, int $errorCode, string $reason): void
+    {
+        $logger = $this->loggerFactory?->channel(self::LOG_CHANNEL);
+        if ($logger === null) {
+            return;
+        }
+
+        $this->runWithLogContext($actor, static function () use ($logger, $errorCode, $reason): void {
+            $logger->warning('Rejected malformed JSON-RPC frame.', [
+                'error_code' => $errorCode,
+                'reason' => $reason,
+            ]);
+        });
+    }
+
+    private function logUnhandledError(ActorInterface $actor, string $method, Throwable $exception): void
+    {
+        $logger = $this->loggerFactory?->channel(self::LOG_CHANNEL);
+        if ($logger === null) {
+            return;
+        }
+
+        $this->runWithLogContext($actor, static function () use ($logger, $method, $exception): void {
+            $logger->error('Unhandled exception while handling MCP request.', [
+                'exception' => $exception,
+                'method' => $method,
+            ]);
+        });
+    }
+
+    /**
+     * @param callable(): void $callback
+     */
+    private function runWithLogContext(ActorInterface $actor, callable $callback): void
+    {
+        if ($this->logContext === null) {
+            $callback();
+
+            return;
+        }
+
+        $this->logContext->with([
+            'transport' => 'mcp',
+            'actor_id' => $actor->id(),
+            'actor_type' => $actor->type()->value,
+        ], $callback);
     }
 
     /**

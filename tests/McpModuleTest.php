@@ -11,6 +11,8 @@ use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Container\ContainerBuilder;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\LogContextStoreInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
@@ -30,6 +32,7 @@ use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
 use PhrameCms\Mcp\Contract\McpServerInterface;
 use PhrameCms\Mcp\Exception\McpException;
 use PhrameCms\Mcp\McpModule;
+use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
 use PhrameCms\Mcp\Protocol\JsonRpcResponse;
 use PhrameCms\Mcp\Protocol\ResourceContent;
@@ -37,6 +40,7 @@ use PhrameCms\Mcp\Protocol\ResourceDefinition;
 use PhrameCms\Mcp\Resource\ConfigResourceProvider;
 use PhrameCms\Mcp\Resource\ProposalResourceProvider;
 use PhrameCms\Mcp\Server\McpServer;
+use PhrameCms\Mcp\Tests\Support\RecordingLoggerChannelFactory;
 use PhrameCms\Mcp\Transport\HttpMcpHandler;
 use PhrameCms\Mcp\Transport\StdioTransport;
 use PhrameCms\Routing\HttpKernel;
@@ -47,6 +51,8 @@ use PhrameCms\User\Security\AuthenticatedActor;
 use PhrameCms\User\UserModule;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
+use ReflectionProperty;
+use RuntimeException;
 use stdClass;
 
 final class McpModuleTest extends TestCase
@@ -1025,6 +1031,147 @@ final class McpModuleTest extends TestCase
         } catch (ContainerException $e) {
             self::assertStringContainsString('maxLineBytes', $e->getMessage());
         }
+    }
+
+    public function testMcpModuleWiresLoggerChannelFactoryAndLogContextStoreIntoServerAndTransports(): void
+    {
+        $boomException = new RuntimeException('wired tool boom');
+        $loggingOverrideModule = new class ($boomException) implements ModuleInterface {
+            public function __construct(
+                private readonly RuntimeException $exception,
+            ) {}
+
+            public function name(): string
+            {
+                return 'test.logging_override';
+            }
+
+            public function dependencies(): array
+            {
+                return [];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(
+                    RecordingLoggerChannelFactory::class,
+                    static function (ContainerInterface $container): RecordingLoggerChannelFactory {
+                        $logContext = $container->get(LogContextStoreInterface::class);
+                        if (!$logContext instanceof LogContextStoreInterface) {
+                            throw new RuntimeException('Expected LogContextStoreInterface.');
+                        }
+
+                        return new RecordingLoggerChannelFactory($logContext);
+                    },
+                );
+                $builder->alias(LoggerChannelFactoryInterface::class, RecordingLoggerChannelFactory::class);
+
+                $exception = $this->exception;
+                $builder->singleton(
+                    'test.operation.boom',
+                    static fn(): OperationInterface => new class ($exception) implements OperationInterface {
+                        public function __construct(
+                            private readonly RuntimeException $exception,
+                        ) {}
+
+                        public function metadata(): OperationMetadata
+                        {
+                            return new OperationMetadata(
+                                name: 'test.boom',
+                                description: 'Throws runtime exception.',
+                                inputSchema: ['type' => 'object'],
+                                outputSchema: ['type' => 'object'],
+                            );
+                        }
+
+                        public function execute(array $input, ExecutionContext $context): OperationResult
+                        {
+                            throw $this->exception;
+                        }
+                    },
+                    [OperationRegistry::OPERATION_TAG],
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new UserModule(),
+            new RoutingModule(),
+            new McpModule(),
+            $loggingOverrideModule,
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        $server = $container->get(McpServerInterface::class);
+        $httpKernel = $container->get(HttpKernel::class);
+        $stdioTransport = $container->get(StdioTransport::class);
+        $tokenManager = $container->get(AgentTokenManager::class);
+        $loggerFactory = $container->get(RecordingLoggerChannelFactory::class);
+        $logContext = $container->get(LogContextStoreInterface::class);
+
+        self::assertInstanceOf(McpServerInterface::class, $server);
+        self::assertInstanceOf(HttpKernel::class, $httpKernel);
+        self::assertInstanceOf(StdioTransport::class, $stdioTransport);
+        self::assertInstanceOf(AgentTokenManager::class, $tokenManager);
+        self::assertInstanceOf(RecordingLoggerChannelFactory::class, $loggerFactory);
+        self::assertInstanceOf(LogContextStoreInterface::class, $logContext);
+
+        // 1. Container-wired McpServer logs unhandled tool exceptions with active transport=mcp context.
+        $admin = new AuthenticatedActor('agent-wired', ActorType::Agent, ['*']);
+        $toolResponse = $server->handle(
+            JsonRpcRequest::fromArray([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'tools/call',
+                'params' => ['name' => 'test_boom'],
+            ]),
+            $admin,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $toolResponse);
+        self::assertSame(JsonRpcError::INTERNAL_ERROR, $toolResponse->error?->code);
+        self::assertSame([], $logContext->all());
+
+        $mcpRecords = $loggerFactory->recordsForChannel(McpServer::LOG_CHANNEL);
+        self::assertCount(1, $mcpRecords);
+        self::assertSame('error', $mcpRecords[0]['level']);
+        self::assertSame($boomException, $mcpRecords[0]['context']['exception']);
+        self::assertSame('mcp', $mcpRecords[0]['ambient']['transport']);
+        self::assertSame('agent-wired', $mcpRecords[0]['ambient']['actor_id']);
+        self::assertIsString($mcpRecords[0]['ambient']['correlation_id']);
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $mcpRecords[0]['ambient']['correlation_id']);
+
+        // 2. Container-wired HttpMcpHandler logs malformed JSON-RPC frames on 'mcp' channel with active context.
+        $loggerFactory->reset();
+        $token = $tokenManager->issue('agent-http-wired', ['*']);
+        $factory = new Psr17Factory();
+        $badJsonResponse = $httpKernel->handle(
+            $factory
+                ->createServerRequest('POST', '/mcp')
+                ->withHeader('Authorization', 'Bearer ' . $token->plaintextToken)
+                ->withHeader('Content-Type', 'application/json')
+                ->withHeader('X-Correlation-Id', 'http-wired-corr')
+                ->withBody($factory->createStream('{malformed')),
+        );
+        self::assertSame(400, $badJsonResponse->getStatusCode());
+        self::assertSame([], $logContext->all());
+
+        $httpMcpRecords = $loggerFactory->recordsForChannel(HttpMcpHandler::LOG_CHANNEL);
+        self::assertCount(1, $httpMcpRecords);
+        self::assertSame('warning', $httpMcpRecords[0]['level']);
+        self::assertSame('mcp', $httpMcpRecords[0]['ambient']['transport']);
+        self::assertSame('agent', $httpMcpRecords[0]['ambient']['actor_type']);
+        self::assertIsString($httpMcpRecords[0]['ambient']['actor_id']);
+        self::assertNotSame('', $httpMcpRecords[0]['ambient']['actor_id']);
+
+        // 3. Container-wired StdioTransport receives LoggerChannelFactoryInterface and LogContextStoreInterface.
+        $stdioLoggerProp = new ReflectionProperty(StdioTransport::class, 'loggerFactory');
+        $stdioContextProp = new ReflectionProperty(StdioTransport::class, 'logContext');
+        self::assertSame($loggerFactory, $stdioLoggerProp->getValue($stdioTransport));
+        self::assertSame($logContext, $stdioContextProp->getValue($stdioTransport));
     }
 
     /**
