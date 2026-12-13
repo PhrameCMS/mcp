@@ -7,7 +7,9 @@ namespace PhrameCms\Mcp\Tests\Transport;
 use InvalidArgumentException;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\LogContextStoreInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Logging\AmbientLogContextStore;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationMetadata;
@@ -22,6 +24,7 @@ use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
 use PhrameCms\Mcp\Protocol\JsonRpcResponse;
 use PhrameCms\Mcp\Server\McpServer;
+use PhrameCms\Mcp\Tests\Support\RecordingLoggerChannelFactory;
 use PhrameCms\Mcp\Transport\StdioTransport;
 use PhrameCms\User\Security\AuthenticatedActor;
 use PHPUnit\Framework\Assert;
@@ -574,6 +577,267 @@ final class StdioTransportTest extends TestCase
             self::fail('Expected InvalidArgumentException for non-positive maxLineBytes.');
         } catch (InvalidArgumentException $e) {
             self::assertStringContainsString('maxLineBytes', $e->getMessage());
+        }
+    }
+
+    public function testMalformedFramesAndUnhandledErrorsLogToMcpChannelWithoutContaminatingStdout(): void
+    {
+        $logContext = new AmbientLogContextStore();
+        $loggerFactory = new RecordingLoggerChannelFactory($logContext);
+        $toolException = new RuntimeException('boom-db-secret');
+
+        /** @var list<array<string, string|int|float|bool>> $observedContexts */
+        $observedContexts = [];
+        $okOp = new class ($logContext, $observedContexts) implements OperationInterface {
+            /**
+             * @param list<array<string, string|int|float|bool>> $observedContexts
+             */
+            public function __construct(
+                private readonly LogContextStoreInterface $logContext,
+                private array &$observedContexts,
+            ) {}
+
+            public function metadata(): OperationMetadata
+            {
+                return new OperationMetadata(
+                    name: 'probe.ping',
+                    description: 'Records active log context.',
+                    inputSchema: ['type' => 'object'],
+                    outputSchema: ['type' => 'object'],
+                );
+            }
+
+            public function execute(array $input, ExecutionContext $context): OperationResult
+            {
+                $this->observedContexts[] = $this->logContext->all();
+
+                return new OperationResult(['ok' => true]);
+            }
+        };
+
+        $boomOp = new class ($toolException) implements OperationInterface {
+            public function __construct(
+                private readonly RuntimeException $exception,
+            ) {}
+
+            public function metadata(): OperationMetadata
+            {
+                return new OperationMetadata(
+                    name: 'probe.boom',
+                    description: 'Throws RuntimeException.',
+                    inputSchema: ['type' => 'object'],
+                    outputSchema: ['type' => 'object'],
+                );
+            }
+
+            public function execute(array $input, ExecutionContext $context): OperationResult
+            {
+                throw $this->exception;
+            }
+        };
+
+        $registry = new OperationRegistry([$okOp, $boomOp]);
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: new AllowAllPolicyEnforcer(),
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+            loggerFactory: $loggerFactory,
+            logContext: $logContext,
+        );
+        $server = new McpServer(
+            operationRegistry: $registry,
+            operationBus: $bus,
+            loggerFactory: $loggerFactory,
+            logContext: $logContext,
+        );
+
+        $input = fopen('php://memory', 'r+b');
+        $output = fopen('php://memory', 'r+b');
+        $error = fopen('php://memory', 'r+b');
+        self::assertIsResource($input);
+        self::assertIsResource($output);
+        self::assertIsResource($error);
+
+        $secretToken = 'super-secret-mcp-token-999';
+        $lines = [
+            '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe_ping"}}',
+            '{"jsonrpc":"2.0","authorization":"Bearer ' . $secretToken . '", broken',
+            '[1, 2, 3]',
+            '{"jsonrpc":"1.0","id":"bad-ver","method":"ping"}',
+            '{"jsonrpc":"2.0","id":2,"method":"ping","params":{"token":"' . $secretToken . str_repeat('x', 200) . '"}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"probe_boom"}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"probe_ping"}}',
+        ];
+
+        fwrite($input, implode("\n", $lines) . "\n");
+        rewind($input);
+
+        $actor = new AuthenticatedActor('agent-stdio-log', ActorType::Agent, ['*']);
+        $transport = new StdioTransport(
+            server: $server,
+            input: $input,
+            output: $output,
+            error: $error,
+            maxLineBytes: 120,
+            loggerFactory: $loggerFactory,
+            logContext: $logContext,
+        );
+        $transport->run($actor);
+
+        rewind($output);
+        $rawOutput = stream_get_contents($output);
+        self::assertIsString($rawOutput);
+
+        fclose($input);
+        fclose($output);
+        fclose($error);
+
+        // Stdout must remain strictly pure valid JSON-RPC frames with zero operational log contamination.
+        self::assertStringNotContainsString('[phramecms-mcp]', $rawOutput);
+        self::assertStringNotContainsString($secretToken, $rawOutput);
+        self::assertStringNotContainsString('boom-db-secret', $rawOutput);
+
+        $outputLines = explode("\n", rtrim($rawOutput, "\n"));
+        self::assertCount(7, $outputLines);
+        foreach ($outputLines as $outputLine) {
+            $decoded = json_decode($outputLine, true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertSame('2.0', $decoded['jsonrpc']);
+        }
+
+        // Sequential stdio requests must not leak correlation_id across requests and must restore clean context.
+        self::assertSame([], $logContext->all());
+        self::assertCount(2, $observedContexts);
+        self::assertSame('mcp', $observedContexts[0]['transport']);
+        self::assertSame('agent-stdio-log', $observedContexts[0]['actor_id']);
+        self::assertSame('agent', $observedContexts[0]['actor_type']);
+        self::assertSame('mcp', $observedContexts[1]['transport']);
+        self::assertNotSame($observedContexts[0]['correlation_id'], $observedContexts[1]['correlation_id']);
+
+        $mcpRecords = $loggerFactory->recordsForChannel(StdioTransport::LOG_CHANNEL);
+        self::assertCount(5, $mcpRecords);
+
+        // 1. Invalid JSON -> warning (without leaking secret token)
+        self::assertSame('warning', $mcpRecords[0]['level']);
+        self::assertSame('Rejected malformed JSON-RPC frame.', $mcpRecords[0]['message']);
+        self::assertSame(JsonRpcError::PARSE_ERROR, $mcpRecords[0]['context']['error_code']);
+        self::assertIsString($mcpRecords[0]['context']['reason']);
+        self::assertStringStartsWith('JSON parse error:', $mcpRecords[0]['context']['reason']);
+        self::assertSame([
+            'transport' => 'mcp',
+            'actor_id' => 'agent-stdio-log',
+            'actor_type' => 'agent',
+        ], $mcpRecords[0]['ambient']);
+
+        // 2. Non-object JSON -> warning
+        self::assertSame('warning', $mcpRecords[1]['level']);
+        self::assertSame([
+            'error_code' => JsonRpcError::INVALID_REQUEST,
+            'reason' => 'Invalid JSON-RPC request object.',
+        ], $mcpRecords[1]['context']);
+
+        // 3. Invalid JSON-RPC envelope -> warning
+        self::assertSame('warning', $mcpRecords[2]['level']);
+        self::assertSame([
+            'error_code' => JsonRpcError::INVALID_REQUEST,
+            'reason' => 'Invalid or missing JSON-RPC version; expected "2.0".',
+        ], $mcpRecords[2]['context']);
+
+        // 4. Oversized line -> warning
+        self::assertSame('warning', $mcpRecords[3]['level']);
+        self::assertSame([
+            'error_code' => JsonRpcError::INVALID_REQUEST,
+            'reason' => 'Request line exceeds maximum allowed size of 120 bytes.',
+        ], $mcpRecords[3]['context']);
+
+        // 5. Unhandled tool exception -> error with active transport=mcp & distinct correlation_id
+        self::assertSame('error', $mcpRecords[4]['level']);
+        self::assertSame($toolException, $mcpRecords[4]['context']['exception']);
+        self::assertSame('tools/call', $mcpRecords[4]['context']['method']);
+        self::assertSame('probe_boom', $mcpRecords[4]['context']['tool']);
+        self::assertSame('mcp', $mcpRecords[4]['ambient']['transport']);
+        self::assertIsString($mcpRecords[4]['ambient']['correlation_id']);
+        self::assertNotSame($observedContexts[0]['correlation_id'], $mcpRecords[4]['ambient']['correlation_id']);
+        self::assertNotSame($observedContexts[1]['correlation_id'], $mcpRecords[4]['ambient']['correlation_id']);
+
+        // Secret token from malformed/oversized frames must NEVER appear in any log message or context.
+        foreach ($mcpRecords as $record) {
+            self::assertStringNotContainsString($secretToken, $record['message']);
+            $serializedContext = json_encode($record['context'], JSON_PARTIAL_OUTPUT_ON_ERROR);
+            self::assertIsString($serializedContext);
+            self::assertStringNotContainsString($secretToken, $serializedContext);
+        }
+    }
+
+    public function testUnhandledServerThrowableInStdioLogsErrorWithAndWithoutLogContext(): void
+    {
+        $thrown = new RuntimeException('direct server failure');
+        $server = new class ($thrown) implements McpServerInterface {
+            public function __construct(
+                private readonly RuntimeException $exception,
+            ) {}
+
+            public function handle(JsonRpcRequest $request, ActorInterface $actor): ?JsonRpcResponse
+            {
+                throw $this->exception;
+            }
+        };
+
+        foreach ([new AmbientLogContextStore(), null] as $logContext) {
+            $loggerFactory = new RecordingLoggerChannelFactory($logContext);
+
+            $input = fopen('php://memory', 'r+b');
+            $output = fopen('php://memory', 'r+b');
+            $error = fopen('php://memory', 'r+b');
+            self::assertIsResource($input);
+            self::assertIsResource($output);
+            self::assertIsResource($error);
+
+            fwrite($input, '{"jsonrpc":"2.0","id":7,"method":"ping"}' . "\n");
+            rewind($input);
+
+            $transport = new StdioTransport(
+                server: $server,
+                input: $input,
+                output: $output,
+                error: $error,
+                loggerFactory: $loggerFactory,
+                logContext: $logContext,
+            );
+            $transport->run();
+
+            rewind($output);
+            $rawOutput = stream_get_contents($output);
+            self::assertIsString($rawOutput);
+
+            fclose($input);
+            fclose($output);
+            fclose($error);
+
+            $decoded = json_decode(trim($rawOutput), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertSame(7, $decoded['id']);
+            self::assertIsArray($decoded['error']);
+            self::assertSame(JsonRpcError::INTERNAL_ERROR, $decoded['error']['code']);
+
+            $records = $loggerFactory->recordsForChannel(StdioTransport::LOG_CHANNEL);
+            self::assertCount(1, $records);
+            self::assertSame('error', $records[0]['level']);
+            self::assertSame('Unhandled exception while handling MCP request.', $records[0]['message']);
+            self::assertSame([
+                'exception' => $thrown,
+                'method' => 'ping',
+            ], $records[0]['context']);
+
+            if ($logContext !== null) {
+                self::assertSame([
+                    'transport' => 'mcp',
+                    'actor_id' => 'stdio',
+                    'actor_type' => 'agent',
+                ], $records[0]['ambient']);
+                self::assertSame([], $logContext->all());
+            }
         }
     }
 }

@@ -10,6 +10,7 @@ use Nyholm\Psr7\Factory\Psr17Factory;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Logging\AmbientLogContextStore;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationMetadata;
@@ -23,6 +24,7 @@ use PhrameCms\Mcp\Protocol\JsonRpcError;
 use PhrameCms\Mcp\Protocol\JsonRpcRequest;
 use PhrameCms\Mcp\Protocol\JsonRpcResponse;
 use PhrameCms\Mcp\Server\McpServer;
+use PhrameCms\Mcp\Tests\Support\RecordingLoggerChannelFactory;
 use PhrameCms\Mcp\Transport\HttpMcpHandler;
 use PhrameCms\User\Security\AuthenticatedActor;
 use PHPUnit\Framework\TestCase;
@@ -636,6 +638,133 @@ final class HttpMcpHandlerTest extends TestCase
         } catch (InvalidArgumentException $e) {
             self::assertStringContainsString('Invalid allowed origin', $e->getMessage());
         }
+    }
+
+    public function testMalformedFramesAndUnhandledErrorsLogToMcpChannelWithoutLeakingSecrets(): void
+    {
+        $factory = new Psr17Factory();
+        $logContext = new AmbientLogContextStore();
+        $logContext->set('correlation_id', 'http-corr-1');
+        $loggerFactory = new RecordingLoggerChannelFactory($logContext);
+        $serverCrash = new RuntimeException('http server crash');
+
+        $server = new class ($serverCrash) implements McpServerInterface {
+            public function __construct(
+                private readonly RuntimeException $exception,
+            ) {}
+
+            public function handle(JsonRpcRequest $request, ActorInterface $actor): ?JsonRpcResponse
+            {
+                throw $this->exception;
+            }
+        };
+
+        $handler = new HttpMcpHandler(
+            server: $server,
+            responseFactory: $factory,
+            streamFactory: $factory,
+            loggerFactory: $loggerFactory,
+            logContext: $logContext,
+        );
+        $actor = new AuthenticatedActor('agent-http-log', ActorType::Agent, ['*']);
+
+        $bodySecret = 'secret-http-body-token-xyz';
+        $headerSecret = 'secret-http-header-token-abc';
+
+        $requests = [
+            '   ',
+            '{"jsonrpc":"2.0","token":"' . $bodySecret . '", broken',
+            '[1, 2]',
+            '{"jsonrpc":"1.0","id":7,"method":"ping"}',
+            '{"jsonrpc":"2.0","id":8,"method":"ping"}',
+        ];
+
+        foreach ($requests as $index => $payload) {
+            $response = $handler->handle(
+                $factory
+                    ->createServerRequest('POST', '/mcp')
+                    ->withHeader('Content-Type', 'application/json')
+                    ->withHeader('Authorization', 'Bearer ' . $headerSecret)
+                    ->withAttribute(HttpMcpHandler::ACTOR_ATTRIBUTE, $actor)
+                    ->withBody($factory->createStream($payload)),
+            );
+
+            self::assertSame($index === 4 ? 500 : 400, $response->getStatusCode());
+            self::assertSame(['correlation_id' => 'http-corr-1'], $logContext->all());
+        }
+
+        $records = $loggerFactory->recordsForChannel(HttpMcpHandler::LOG_CHANNEL);
+        self::assertCount(5, $records);
+
+        self::assertSame('warning', $records[0]['level']);
+        self::assertSame('Rejected malformed JSON-RPC frame.', $records[0]['message']);
+        self::assertSame([
+            'error_code' => JsonRpcError::PARSE_ERROR,
+            'reason' => 'Empty JSON-RPC request body.',
+        ], $records[0]['context']);
+        self::assertSame([
+            'correlation_id' => 'http-corr-1',
+            'transport' => 'mcp',
+            'actor_id' => 'agent-http-log',
+            'actor_type' => 'agent',
+        ], $records[0]['ambient']);
+
+        self::assertSame('warning', $records[1]['level']);
+        self::assertSame(JsonRpcError::PARSE_ERROR, $records[1]['context']['error_code']);
+        self::assertIsString($records[1]['context']['reason']);
+        self::assertStringStartsWith('JSON parse error:', $records[1]['context']['reason']);
+
+        self::assertSame('warning', $records[2]['level']);
+        self::assertSame([
+            'error_code' => JsonRpcError::INVALID_REQUEST,
+            'reason' => 'Invalid JSON-RPC request object.',
+        ], $records[2]['context']);
+
+        self::assertSame('warning', $records[3]['level']);
+        self::assertSame([
+            'error_code' => JsonRpcError::INVALID_REQUEST,
+            'reason' => 'Invalid or missing JSON-RPC version; expected "2.0".',
+        ], $records[3]['context']);
+
+        self::assertSame('error', $records[4]['level']);
+        self::assertSame('Unhandled exception while handling MCP request.', $records[4]['message']);
+        self::assertSame([
+            'exception' => $serverCrash,
+            'method' => 'ping',
+        ], $records[4]['context']);
+        self::assertSame([
+            'correlation_id' => 'http-corr-1',
+            'transport' => 'mcp',
+            'actor_id' => 'agent-http-log',
+            'actor_type' => 'agent',
+        ], $records[4]['ambient']);
+
+        foreach ($records as $record) {
+            self::assertStringNotContainsString($bodySecret, $record['message']);
+            self::assertStringNotContainsString($headerSecret, $record['message']);
+            $serializedContext = json_encode($record['context'], JSON_PARTIAL_OUTPUT_ON_ERROR);
+            self::assertIsString($serializedContext);
+            self::assertStringNotContainsString($bodySecret, $serializedContext);
+            self::assertStringNotContainsString($headerSecret, $serializedContext);
+        }
+
+        // Also works cleanly when LoggerChannelFactoryInterface is provided without LogContextStoreInterface.
+        $loggerWithoutContext = new RecordingLoggerChannelFactory();
+        $handlerWithoutContext = new HttpMcpHandler(
+            server: $server,
+            responseFactory: $factory,
+            streamFactory: $factory,
+            loggerFactory: $loggerWithoutContext,
+        );
+        $respWithoutContext = $handlerWithoutContext->handle(
+            $factory
+                ->createServerRequest('POST', '/mcp')
+                ->withHeader('Content-Type', 'application/json')
+                ->withAttribute(HttpMcpHandler::ACTOR_ATTRIBUTE, $actor)
+                ->withBody($factory->createStream('{invalid')),
+        );
+        self::assertSame(400, $respWithoutContext->getStatusCode());
+        self::assertCount(1, $loggerWithoutContext->recordsForChannel(HttpMcpHandler::LOG_CHANNEL));
     }
 
     /**
