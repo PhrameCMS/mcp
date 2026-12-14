@@ -28,6 +28,7 @@ use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Database\Schema\SchemaInstallRunner;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
 use PhrameCms\Mcp\Exception\McpException;
@@ -165,6 +166,18 @@ final class McpServerTest extends TestCase
         $getProps = self::requireMap($getSchema['properties']);
         self::assertArrayNotHasKey('dry_run', $getProps);
         self::assertArrayNotHasKey('idempotency_key', $getProps);
+
+        // Credential/secret operations (supportsIdempotencyReplay: false) omit idempotency_key
+        foreach (['user_create', 'user_set_password', 'agent_token_create'] as $secretToolName) {
+            $secretProps = self::requireMap(self::requireMap($toolsByName[$secretToolName]['inputSchema'])['properties']);
+            self::assertArrayNotHasKey('idempotency_key', $secretProps, sprintf('Expected %s to omit idempotency_key.', $secretToolName));
+        }
+
+        // Replayable mutating operations continue advertising idempotency_key
+        foreach (['entity_create', 'role_create', 'config_set'] as $replayableToolName) {
+            $replayableProps = self::requireMap(self::requireMap($toolsByName[$replayableToolName]['inputSchema'])['properties']);
+            self::assertArrayHasKey('idempotency_key', $replayableProps, sprintf('Expected %s to advertise idempotency_key.', $replayableToolName));
+        }
         self::assertSame(['readOnlyHint' => true, 'destructiveHint' => false], $toolsByName['entity_get']['annotations']);
 
         // 5. tools/call with dry_run: true -> zero persistence
@@ -277,7 +290,7 @@ final class McpServerTest extends TestCase
 
         $contentResource = $this->readResource($server, $adminAgent, 17, sprintf('phrame://content/node/article/%s', $entityId));
         self::assertSame($entityId, $contentResource['id']);
-        self::assertSame('node', $contentResource['entityType']);
+        self::assertSame('node', $contentResource['entity_type']);
         self::assertSame('article', $contentResource['bundle']);
         self::assertSame(['title' => 'MCP Hello'], $contentResource['fields']);
 
@@ -1379,6 +1392,10 @@ final class McpServerTest extends TestCase
         $kernel->boot();
 
         $container = $kernel->container();
+        $schemaRunner = $container->get(SchemaInstallRunner::class);
+        self::assertInstanceOf(SchemaInstallRunner::class, $schemaRunner);
+        $schemaRunner->installAll();
+
         $registry = $container->get(OperationRegistry::class);
         self::assertInstanceOf(OperationRegistry::class, $registry);
         $bus = $container->get(OperationBus::class);
