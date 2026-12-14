@@ -28,7 +28,7 @@ Native **Model Context Protocol (MCP)** server module for **PhrameCMS**, enablin
 - **Auto-Exposed MCP Tools**:
   - Automatically publishes every Core `OperationInterface` registered by installed modules as a typed MCP Tool using its JSON Schema `inputSchema`.
   - **MCP-safe tool naming & canonical aliases**: Exposes operation names sanitized to MCP-safe underscore identifiers matching `[a-zA-Z0-9_-]{1,64}` (e.g., `entity.create` → `entity_create`, `config.set` → `config_set`) and rewrites registered operation references inside descriptions, while `tools/call` accepts both the MCP-safe name and the canonical dotted operation name.
-  - **Safe mutations**: Exposes `dry_run` on operations with `supportsDryRun: true`, exposes `idempotency_key` on operations with `mutatesState: true` or `supportsDryRun: true`, and supports structured diff previews and snapshot rollback via Core's `OperationBus`.
+  - **Safe mutations**: Exposes `dry_run` on operations with `supportsDryRun: true`, exposes `idempotency_key` on operations with `(mutatesState: true || supportsDryRun: true)` and `supportsIdempotencyReplay: true`, and supports structured diff previews and snapshot rollback via Core's `OperationBus`.
 - **Security & RBAC Discovery Filtering**:
   - Every `tools/call` and `resources/read` executes through Core's `OperationBus` under the authenticated AI Agent Principal — never bypassing permission scopes, validation, or audit logging.
   - `tools/list` and `resources/list` filter discovery results silently (without emitting audit entries) using `OperationVisibilityEnforcerInterface::canDiscover()` when available, falling back to `PolicyEnforcerInterface::assertAllowed()`.
