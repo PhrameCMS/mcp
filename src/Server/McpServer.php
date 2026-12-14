@@ -614,7 +614,7 @@ final readonly class McpServer implements McpServerInterface
                 isError: true,
             );
         } catch (ValidationException $e) {
-            $validation = $e->toArray();
+            $validation = self::formatValidationError($e);
 
             return $this->toolResultResponse(
                 $request->id,
@@ -623,7 +623,7 @@ final readonly class McpServer implements McpServerInterface
                     'message' => $validation['message'],
                     'operation' => $operationName,
                     'errors' => $validation['errors'],
-                    'errorsByPath' => $validation['errorsByPath'],
+                    'errors_by_path' => $validation['errors_by_path'],
                 ],
                 isError: true,
             );
@@ -738,7 +738,7 @@ final readonly class McpServer implements McpServerInterface
                 new JsonRpcError(
                     JsonRpcError::INVALID_PARAMS,
                     $e->getMessage(),
-                    $e->toArray(),
+                    self::formatValidationError($e),
                 ),
             );
         } catch (CoreException $e) {
@@ -777,6 +777,24 @@ final readonly class McpServer implements McpServerInterface
     private function mcpLogger(): ?LoggerInterface
     {
         return $this->loggerFactory?->channel(self::LOG_CHANNEL);
+    }
+
+    /**
+     * @return array{
+     *     message: string,
+     *     errors: list<array{path: string, message: string, keyword?: string}>,
+     *     errors_by_path: array<string, list<string>>,
+     * }
+     */
+    private static function formatValidationError(ValidationException $exception): array
+    {
+        $validation = $exception->validationResult();
+
+        return [
+            'message' => $exception->getMessage(),
+            'errors' => $validation->toArray()['errors'],
+            'errors_by_path' => $validation->errorsByPath(),
+        ];
     }
 
     /**
