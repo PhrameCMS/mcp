@@ -34,7 +34,7 @@ final readonly class McpServer implements McpServerInterface
 {
     public const string LOG_CHANNEL = 'mcp';
     public const string DEFAULT_SERVER_VERSION = '0.2.0';
-    public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth_whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config_list and content schemas via entity_schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries.';
+    public const string DEFAULT_INSTRUCTIONS = 'This is the PhrameCMS MCP server exposing PhrameCMS CMS operations as tools and read-only state as resources. Call auth_whoami (when available) to verify connectivity and inspect the authenticated actor identity and granted scopes. Discover existing configuration keys via config_list and content schemas via entity_schema (or MCP resources phrame://schema/entities and phrame://schema/config) before reading or writing specific targets. Mutating operations support dry_run: true for safe diff previews and idempotency_key for safe retries when advertised in their tool schema.';
 
     private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
     private const int MAX_TOOL_NAME_LENGTH = 64;
@@ -238,7 +238,7 @@ final readonly class McpServer implements McpServerInterface
                 ];
             }
 
-            if (!isset($properties['idempotency_key'])) {
+            if ($metadata->supportsIdempotencyReplay && !isset($properties['idempotency_key'])) {
                 $properties['idempotency_key'] = [
                     'type' => 'string',
                     'minLength' => 1,

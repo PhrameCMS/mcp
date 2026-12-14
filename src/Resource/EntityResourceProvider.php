@@ -110,7 +110,7 @@ final readonly class EntityResourceProvider implements McpResourceProviderInterf
         $entity = $result->data['entity'] ?? null;
         if (
             !is_array($entity)
-            || ($entity['entityType'] ?? null) !== $parsed['entity_type']
+            || ($entity['entity_type'] ?? null) !== $parsed['entity_type']
             || ($entity['bundle'] ?? null) !== $parsed['bundle']
         ) {
             throw ResourceNotFoundException::forUri($uri);

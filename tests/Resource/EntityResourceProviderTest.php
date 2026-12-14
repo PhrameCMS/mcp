@@ -154,7 +154,7 @@ final class EntityResourceProviderTest extends TestCase
                     return new OperationResult(data: [
                         'entity' => [
                             'id' => $input['id'],
-                            'entityType' => 'node',
+                            'entity_type' => 'node',
                             'bundle' => 'article',
                             'fields' => ['title' => 'Hello'],
                         ],
@@ -176,7 +176,7 @@ final class EntityResourceProviderTest extends TestCase
         $entityContent = $provider->read('phrame://content/node/article/ent-1', $actor);
         self::assertSame('phrame://content/node/article/ent-1', $entityContent->uri);
         self::assertSame(
-            ['id' => 'ent-1', 'entityType' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Hello']],
+            ['id' => 'ent-1', 'entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Hello']],
             json_decode($entityContent->text, true, 512, JSON_THROW_ON_ERROR),
         );
 
@@ -191,7 +191,7 @@ final class EntityResourceProviderTest extends TestCase
         // Entity type mismatch
         try {
             $provider->read('phrame://content/user/article/ent-1', $actor);
-            self::fail('Expected ResourceNotFoundException for entityType mismatch.');
+            self::fail('Expected ResourceNotFoundException for entity_type mismatch.');
         } catch (ResourceNotFoundException $e) {
             self::assertSame('phrame://content/user/article/ent-1', $e->uri());
         }
@@ -384,7 +384,7 @@ final class EntityResourceProviderTest extends TestCase
                 static fn(): OperationResult => new OperationResult(data: [
                     'entity' => [
                         'id' => 'ent-utf8',
-                        'entityType' => 'node',
+                        'entity_type' => 'node',
                         'bundle' => 'article',
                         'fields' => ['title' => "title-\xB1\x31"],
                     ],

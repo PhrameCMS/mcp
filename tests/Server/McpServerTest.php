@@ -17,6 +17,7 @@ use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\InMemoryIdempotencyStore;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationRegistry;
@@ -27,6 +28,7 @@ use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Database\Schema\SchemaInstallRunner;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
 use PhrameCms\Mcp\Exception\McpException;
@@ -164,6 +166,18 @@ final class McpServerTest extends TestCase
         $getProps = self::requireMap($getSchema['properties']);
         self::assertArrayNotHasKey('dry_run', $getProps);
         self::assertArrayNotHasKey('idempotency_key', $getProps);
+
+        // Credential/secret operations (supportsIdempotencyReplay: false) omit idempotency_key
+        foreach (['user_create', 'user_set_password', 'agent_token_create'] as $secretToolName) {
+            $secretProps = self::requireMap(self::requireMap($toolsByName[$secretToolName]['inputSchema'])['properties']);
+            self::assertArrayNotHasKey('idempotency_key', $secretProps, sprintf('Expected %s to omit idempotency_key.', $secretToolName));
+        }
+
+        // Replayable mutating operations continue advertising idempotency_key
+        foreach (['entity_create', 'role_create', 'config_set'] as $replayableToolName) {
+            $replayableProps = self::requireMap(self::requireMap($toolsByName[$replayableToolName]['inputSchema'])['properties']);
+            self::assertArrayHasKey('idempotency_key', $replayableProps, sprintf('Expected %s to advertise idempotency_key.', $replayableToolName));
+        }
         self::assertSame(['readOnlyHint' => true, 'destructiveHint' => false], $toolsByName['entity_get']['annotations']);
 
         // 5. tools/call with dry_run: true -> zero persistence
@@ -276,7 +290,7 @@ final class McpServerTest extends TestCase
 
         $contentResource = $this->readResource($server, $adminAgent, 17, sprintf('phrame://content/node/article/%s', $entityId));
         self::assertSame($entityId, $contentResource['id']);
-        self::assertSame('node', $contentResource['entityType']);
+        self::assertSame('node', $contentResource['entity_type']);
         self::assertSame('article', $contentResource['bundle']);
         self::assertSame(['title' => 'MCP Hello'], $contentResource['fields']);
 
@@ -1378,6 +1392,10 @@ final class McpServerTest extends TestCase
         $kernel->boot();
 
         $container = $kernel->container();
+        $schemaRunner = $container->get(SchemaInstallRunner::class);
+        self::assertInstanceOf(SchemaInstallRunner::class, $schemaRunner);
+        $schemaRunner->installAll();
+
         $registry = $container->get(OperationRegistry::class);
         self::assertInstanceOf(OperationRegistry::class, $registry);
         $bus = $container->get(OperationBus::class);
@@ -3088,6 +3106,294 @@ final class McpServerTest extends TestCase
 
         self::assertSame(['provider' => 'first'], $payload);
         self::assertFalse($secondProvider->readCalled);
+    }
+
+    public function testToolsListGatesIdempotencyKeyBySupportsIdempotencyReplayAndForwardsInToolsCall(): void
+    {
+        $secretCreateOp = new class implements OperationInterface {
+            public int $callCount = 0;
+
+            /** @var list<?string> */
+            public array $receivedIdempotencyKeys = [];
+
+            public function metadata(): OperationMetadata
+            {
+                return new OperationMetadata(
+                    name: 'secret.create',
+                    description: 'Create a credentialed resource without idempotency replay.',
+                    inputSchema: [
+                        'type' => 'object',
+                        'properties' => [
+                            'username' => ['type' => 'string'],
+                        ],
+                        'required' => ['username'],
+                    ],
+                    outputSchema: ['type' => 'object'],
+                    requiredPermissions: ['secret.create'],
+                    mutatesState: true,
+                    supportsDryRun: true,
+                    supportsIdempotencyReplay: false,
+                );
+            }
+
+            public function execute(array $input, ExecutionContext $context): OperationResult
+            {
+                ++$this->callCount;
+                $this->receivedIdempotencyKeys[] = $context->idempotencyKey;
+
+                return new OperationResult(data: ['call' => $this->callCount, 'username' => $input['username']]);
+            }
+        };
+
+        $registry = new OperationRegistry([
+            $secretCreateOp,
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'secret.rotate',
+                        description: 'Rotate a secret without dry_run or idempotency replay.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: false,
+                        supportsIdempotencyReplay: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['rotated' => true]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'secret.preview',
+                        description: 'Non-mutating dry-run operation without idempotency replay.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'target' => ['type' => 'string'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: true,
+                        supportsIdempotencyReplay: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['preview' => true]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'item.read',
+                        description: 'Read-only operation with default supportsIdempotencyReplay.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: false,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['id' => $input['id'] ?? null]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'item.create',
+                        description: 'Mutating dry-run operation with idempotency replay enabled.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'title' => ['type' => 'string'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: true,
+                        supportsIdempotencyReplay: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['created' => true]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'item.delete',
+                        description: 'Mutating operation without dry_run, with idempotency replay enabled.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: true,
+                        supportsDryRun: false,
+                        supportsIdempotencyReplay: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['deleted' => true]);
+                }
+            },
+            new class implements OperationInterface {
+                public function metadata(): OperationMetadata
+                {
+                    return new OperationMetadata(
+                        name: 'item.preview',
+                        description: 'Non-mutating dry-run operation with idempotency replay enabled.',
+                        inputSchema: [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                            ],
+                        ],
+                        outputSchema: ['type' => 'object'],
+                        mutatesState: false,
+                        supportsDryRun: true,
+                        supportsIdempotencyReplay: true,
+                    );
+                }
+
+                public function execute(array $input, ExecutionContext $context): OperationResult
+                {
+                    return new OperationResult(data: ['preview' => true]);
+                }
+            },
+        ]);
+
+        $policyEnforcer = new class implements PolicyEnforcerInterface {
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                if ($actor->id() === 'agent-denied') {
+                    throw new AuthorizationException(
+                        message: 'Forbidden.',
+                        operation: $operation,
+                        actorId: $actor->id(),
+                        requiredPermissions: $requiredPermissions,
+                    );
+                }
+            }
+        };
+
+        $bus = new OperationBus(
+            registry: $registry,
+            policyEnforcer: $policyEnforcer,
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+            idempotencyStore: new InMemoryIdempotencyStore(),
+        );
+        $server = new McpServer($registry, $bus, policyEnforcer: $policyEnforcer);
+        $allowedActor = new AuthenticatedActor('agent-allowed', ActorType::Agent, ['*']);
+        $deniedActor = new AuthenticatedActor('agent-denied', ActorType::Agent, []);
+
+        // 1. tools/list gates idempotency_key on (mutatesState || supportsDryRun) && supportsIdempotencyReplay
+        $listResponse = $server->handle(
+            JsonRpcRequest::fromArray(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']),
+            $allowedActor,
+        );
+        self::assertInstanceOf(JsonRpcResponse::class, $listResponse);
+        self::assertFalse($listResponse->isError());
+        $result = self::requireMap($listResponse->result);
+        /** @var list<array{name: string, inputSchema: array<string, mixed>}> $tools */
+        $tools = $result['tools'];
+        $byName = [];
+        foreach ($tools as $tool) {
+            $byName[$tool['name']] = $tool;
+        }
+
+        // supportsIdempotencyReplay: false omits idempotency_key even when mutatesState or supportsDryRun is true
+        $secretCreateProps = self::requireMap($byName['secret_create']['inputSchema']['properties']);
+        self::assertArrayHasKey('dry_run', $secretCreateProps);
+        self::assertArrayNotHasKey('idempotency_key', $secretCreateProps);
+
+        $secretRotateProps = self::requireMap($byName['secret_rotate']['inputSchema']['properties']);
+        self::assertArrayNotHasKey('dry_run', $secretRotateProps);
+        self::assertArrayNotHasKey('idempotency_key', $secretRotateProps);
+
+        $secretPreviewProps = self::requireMap($byName['secret_preview']['inputSchema']['properties']);
+        self::assertArrayHasKey('dry_run', $secretPreviewProps);
+        self::assertArrayNotHasKey('idempotency_key', $secretPreviewProps);
+
+        // Read-only (!mutatesState && !supportsDryRun) omits both despite default supportsIdempotencyReplay: true
+        $itemReadProps = self::requireMap($byName['item_read']['inputSchema']['properties']);
+        self::assertArrayNotHasKey('dry_run', $itemReadProps);
+        self::assertArrayNotHasKey('idempotency_key', $itemReadProps);
+
+        // Mutating / dry-run operations with supportsIdempotencyReplay: true continue advertising idempotency_key
+        $itemCreateProps = self::requireMap($byName['item_create']['inputSchema']['properties']);
+        self::assertArrayHasKey('dry_run', $itemCreateProps);
+        self::assertArrayHasKey('idempotency_key', $itemCreateProps);
+
+        $itemDeleteProps = self::requireMap($byName['item_delete']['inputSchema']['properties']);
+        self::assertArrayNotHasKey('dry_run', $itemDeleteProps);
+        self::assertArrayHasKey('idempotency_key', $itemDeleteProps);
+
+        $itemPreviewProps = self::requireMap($byName['item_preview']['inputSchema']['properties']);
+        self::assertArrayHasKey('dry_run', $itemPreviewProps);
+        self::assertArrayHasKey('idempotency_key', $itemPreviewProps);
+
+        // 2. tools/call forwards idempotency_key to OperationBus without pre-bus metadata rejection;
+        //    OperationBus skips replay persistence when supportsIdempotencyReplay is false.
+        $firstCall = $this->callTool($server, $allowedActor, 2, 'secret_create', [
+            'username' => 'alice',
+            'idempotency_key' => 'secret-retry-1',
+        ]);
+        self::assertFalse($firstCall['isError']);
+        self::assertSame(['call' => 1, 'username' => 'alice'], self::requireMap($firstCall['payload']['data']));
+
+        $secondCall = $this->callTool($server, $allowedActor, 3, 'secret_create', [
+            'username' => 'alice',
+            'idempotency_key' => 'secret-retry-1',
+        ]);
+        self::assertFalse($secondCall['isError']);
+        self::assertSame(['call' => 2, 'username' => 'alice'], self::requireMap($secondCall['payload']['data']));
+        self::assertSame(2, $secretCreateOp->callCount);
+        self::assertSame(['secret-retry-1', 'secret-retry-1'], $secretCreateOp->receivedIdempotencyKeys);
+
+        // 3. Unauthorized actor passing idempotency_key on supportsIdempotencyReplay: false hits PolicyEnforcer first
+        $deniedCall = $this->callTool($server, $deniedActor, 4, 'secret_create', [
+            'username' => 'mallory',
+            'idempotency_key' => 'denied-key-1',
+        ]);
+        self::assertTrue($deniedCall['isError']);
+        self::assertSame('authorization_denied', $deniedCall['payload']['error']);
+        self::assertSame('secret.create', $deniedCall['payload']['operation']);
+        self::assertSame(2, $secretCreateOp->callCount);
     }
 
     /**
