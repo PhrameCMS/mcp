@@ -493,10 +493,14 @@ final class McpServerTest extends TestCase
         ]);
         self::assertTrue($invalid['isError']);
         self::assertSame('validation_failed', $invalid['payload']['error']);
+        self::assertIsString($invalid['payload']['message']);
+        self::assertNotSame('', $invalid['payload']['message']);
         self::assertSame('entity_type.create', $invalid['payload']['operation']);
         self::assertIsArray($invalid['payload']['errors']);
         self::assertNotEmpty($invalid['payload']['errors']);
-        self::assertIsArray($invalid['payload']['errorsByPath']);
+        self::assertIsArray($invalid['payload']['errors_by_path']);
+        self::assertNotEmpty($invalid['payload']['errors_by_path']);
+        self::assertArrayNotHasKey('errorsByPath', $invalid['payload']);
 
         // dry_run: true on operation that does not support dry-run
         $unsupportedDryRun = $this->callTool($server, $admin, 2, 'entity.get', [
@@ -760,6 +764,17 @@ final class McpServerTest extends TestCase
         self::assertInstanceOf(JsonRpcResponse::class, $valErr);
         self::assertInstanceOf(JsonRpcError::class, $valErr->error);
         self::assertSame(JsonRpcError::INVALID_PARAMS, $valErr->error->code);
+        self::assertIsArray($valErr->error->data);
+        self::assertSame($valErr->error->message, $valErr->error->data['message']);
+        self::assertSame([
+            [
+                'path' => '',
+                'message' => 'Bad URI query',
+                'keyword' => 'format',
+            ],
+        ], $valErr->error->data['errors']);
+        self::assertSame(['' => ['Bad URI query']], $valErr->error->data['errors_by_path']);
+        self::assertArrayNotHasKey('errorsByPath', $valErr->error->data);
 
         $coreErr = $server->handle(
             JsonRpcRequest::fromArray([
