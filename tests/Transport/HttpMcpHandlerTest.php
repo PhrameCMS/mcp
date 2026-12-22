@@ -155,7 +155,8 @@ final class HttpMcpHandlerTest extends TestCase
 
         $problem = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($problem);
-        self::assertSame(HttpMcpHandler::UNAUTHORIZED_TYPE, $problem['type']);
+        self::assertSame('https://phramecms.org/problems/unauthorized', HttpMcpHandler::UNAUTHORIZED_TYPE);
+        self::assertSame('https://phramecms.org/problems/unauthorized', $problem['type']);
         self::assertSame(401, $problem['status']);
         self::assertSame('Unauthorized', $problem['title']);
         self::assertSame('Authentication required.', $problem['detail']);
@@ -463,7 +464,8 @@ final class HttpMcpHandlerTest extends TestCase
 
             $problem = json_decode((string) $rejectedResponse->getBody(), true, 512, JSON_THROW_ON_ERROR);
             self::assertIsArray($problem);
-            self::assertSame(HttpMcpHandler::FORBIDDEN_TYPE, $problem['type']);
+            self::assertSame('https://phramecms.org/problems/forbidden', HttpMcpHandler::FORBIDDEN_TYPE);
+            self::assertSame('https://phramecms.org/problems/forbidden', $problem['type']);
             self::assertSame('Forbidden', $problem['title']);
             self::assertSame(403, $problem['status']);
             self::assertSame('Origin not allowed.', $problem['detail']);
@@ -506,7 +508,8 @@ final class HttpMcpHandlerTest extends TestCase
         self::assertSame(HttpMcpHandler::CACHE_CONTROL, $missingResponse->getHeaderLine('Cache-Control'));
         $missingProblem = json_decode((string) $missingResponse->getBody(), true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($missingProblem);
-        self::assertSame(HttpMcpHandler::UNSUPPORTED_MEDIA_TYPE, $missingProblem['type']);
+        self::assertSame('https://phramecms.org/problems/unsupported-media-type', HttpMcpHandler::UNSUPPORTED_MEDIA_TYPE);
+        self::assertSame('https://phramecms.org/problems/unsupported-media-type', $missingProblem['type']);
         self::assertSame('Unsupported Media Type', $missingProblem['title']);
         self::assertSame(415, $missingProblem['status']);
         self::assertSame('Content-Type must be application/json.', $missingProblem['detail']);
@@ -564,7 +567,8 @@ final class HttpMcpHandlerTest extends TestCase
         self::assertSame(HttpMcpHandler::CACHE_CONTROL, $oversizedResponse->getHeaderLine('Cache-Control'));
         $problem = json_decode((string) $oversizedResponse->getBody(), true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($problem);
-        self::assertSame(HttpMcpHandler::CONTENT_TOO_LARGE_TYPE, $problem['type']);
+        self::assertSame('https://phramecms.org/problems/content-too-large', HttpMcpHandler::CONTENT_TOO_LARGE_TYPE);
+        self::assertSame('https://phramecms.org/problems/content-too-large', $problem['type']);
         self::assertSame('Content Too Large', $problem['title']);
         self::assertSame(413, $problem['status']);
         self::assertSame(

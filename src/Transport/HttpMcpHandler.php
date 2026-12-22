@@ -29,10 +29,10 @@ final readonly class HttpMcpHandler implements RequestHandlerInterface
     public const string JSON_CONTENT_TYPE = 'application/json';
     public const string PROBLEM_CONTENT_TYPE = 'application/problem+json';
     public const string CACHE_CONTROL = 'private, no-store';
-    public const string UNAUTHORIZED_TYPE = 'https://phramecms.dev/problems/unauthorized';
-    public const string FORBIDDEN_TYPE = 'https://phramecms.dev/problems/forbidden';
-    public const string CONTENT_TOO_LARGE_TYPE = 'https://phramecms.dev/problems/content-too-large';
-    public const string UNSUPPORTED_MEDIA_TYPE = 'https://phramecms.dev/problems/unsupported-media-type';
+    public const string UNAUTHORIZED_TYPE = 'https://phramecms.org/problems/unauthorized';
+    public const string FORBIDDEN_TYPE = 'https://phramecms.org/problems/forbidden';
+    public const string CONTENT_TOO_LARGE_TYPE = 'https://phramecms.org/problems/content-too-large';
+    public const string UNSUPPORTED_MEDIA_TYPE = 'https://phramecms.org/problems/unsupported-media-type';
     public const int DEFAULT_MAX_BODY_BYTES = 1_048_576;
 
     private const int JSON_ENCODE_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
